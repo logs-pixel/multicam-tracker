@@ -16,9 +16,8 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * ONNX Runtime Android (NNAPI NPU + XNNPACK SIMD) 기반 고속 YOLOv8n 비동기 추론기.
- * Rust가 YUV -> 세로 정방향 320x320 RGB 텐서로 변환한 직후 Image를 즉시 닫고,
- * 전용 백그라운드 스레드에서 Latest-Frame-Wins 방식으로 추론하여 프레임 지연을 방지합니다.
+ * ONNX Runtime Android (NNAPI NPU + XNNPACK SIMD) 기반 고정밀 640x640 YOLOv8n 비동기 추론기.
+ * 320 -> 640 해상도 4배 상향으로 원거리/소형 객체 탐지 정확도를 대폭 개선했습니다.
  */
 class YoloOnnxRunner(
     context: Context,
@@ -26,7 +25,7 @@ class YoloOnnxRunner(
 ) : AutoCloseable {
     companion object {
         private const val TAG = "YoloOnnxRunner"
-        const val INPUT_SIZE = 320
+        const val INPUT_SIZE = 640
         private const val MODEL_ASSET_PATH = "models/yolov8n.onnx"
     }
 
@@ -36,10 +35,10 @@ class YoloOnnxRunner(
 
     private val busy = AtomicBoolean(false)
     private val executor = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "YoloInference").apply { priority = Thread.MAX_PRIORITY - 1 }
+        Thread(r, "YoloInference640").apply { priority = Thread.MAX_PRIORITY - 1 }
     }
 
-    // 1 x 3 x 320 x 320 float32 DirectByteBuffer (사전 할당, Zero-GC)
+    // 1 x 3 x 640 x 640 float32 DirectByteBuffer (사전 할당, Zero-GC)
     private val tensorByteBuf: ByteBuffer = ByteBuffer
         .allocateDirect(3 * INPUT_SIZE * INPUT_SIZE * 4)
         .order(ByteOrder.nativeOrder())
@@ -56,9 +55,8 @@ class YoloOnnxRunner(
                 val opts = OrtSession.SessionOptions().apply {
                     setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
                     setIntraOpNumThreads(4)
-                    // NNAPI (NPU/DSP/GPU) 우선 시도, 미지원 기기에서는 자동으로 XNNPACK/CPU 폴백
                     runCatching { addNnapi() }
-                        .onFailure { Log.w(TAG, "NNAPI 비활성, XNNPACK/CPU로 폴백: ${it.message}") }
+                        .onFailure { Log.w(TAG, "NNAPI 비활성, XNNPACK/CPU 폴백: ${it.message}") }
                     runCatching {
                         addXnnpack(mapOf("intra_op_num_threads" to "4"))
                     }
@@ -67,22 +65,17 @@ class YoloOnnxRunner(
                 session = created
                 inputName = created.inputNames.firstOrNull() ?: "images"
                 isModelReady = true
-                Log.i(TAG, "YOLOv8n ONNX 로드 완료 (input=$inputName)")
+                Log.i(TAG, "YOLOv8n 640x640 ONNX 로드 완료 (input=$inputName)")
             }.onFailure { e ->
                 Log.e(TAG, "YOLOv8n 모델 로드 실패: ${e.message}", e)
             }
         }
     }
 
-    /**
-     * 추론기가 유휴 상태일 때만 현재 Image를 Rust로 빠르게 텐서화하고 백그라운드 추론을 예약합니다.
-     * Image는 이 함수가 리턴된 직후 호출자(CameraManager)가 바로 close() 할 수 있습니다.
-     */
     fun trySubmitFrame(role: LensRole, image: Image, timestampNs: Long): Boolean {
         if (!isModelReady || session == null) return false
         if (!busy.compareAndSet(false, true)) return false
 
-        // Image가 살아있는 동안 Rust(Rayon)로 1~2ms 안에 YUV -> 320x320 RGB 텐서 작성
         bridge.prepareYoloTensor(
             role = role,
             image = image,

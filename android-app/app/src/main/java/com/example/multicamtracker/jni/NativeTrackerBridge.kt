@@ -48,6 +48,16 @@ class NativeTrackerBridge : AutoCloseable {
         nativeSetThermalStatus(handlePtr, status)
     }
 
+    fun setClassFilter(filter: ClassFilter) {
+        if (handlePtr == 0L) return
+        nativeSetClassFilter(handlePtr, filter.code)
+    }
+
+    fun setGyro(gx: Float, gy: Float, gz: Float) {
+        if (handlePtr == 0L) return
+        nativeSetGyro(handlePtr, gx, gy, gz)
+    }
+
     fun setTargetTap(normX: Float, normY: Float) {
         if (handlePtr == 0L) return
         nativeSetTargetTap(handlePtr, normX, normY)
@@ -169,6 +179,8 @@ class NativeTrackerBridge : AutoCloseable {
     )
     private external fun nativeSetStreamMode(handlePtr: Long, streamMode: Int, activeMainRole: Int)
     private external fun nativeSetThermalStatus(handlePtr: Long, thermalStatus: Int)
+    private external fun nativeSetClassFilter(handlePtr: Long, filterCode: Int)
+    private external fun nativeSetGyro(handlePtr: Long, gx: Float, gy: Float, gz: Float)
     private external fun nativeSetTargetTap(handlePtr: Long, normX: Float, normY: Float)
     private external fun nativeClearTarget(handlePtr: Long)
     private external fun nativeSubmitYPlane(

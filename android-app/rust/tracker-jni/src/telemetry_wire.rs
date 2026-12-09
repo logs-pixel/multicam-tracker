@@ -38,7 +38,7 @@ pub fn write_telemetry_to_buf(snap: &TelemetrySnapshot, out: &mut [u8]) -> usize
     }
     let mut w = BufWriter::new(out);
 
-    // 0..8: 상태 바이트
+    // 0..8
     w.put_u8(snap.lens_status[0] as u8);
     w.put_u8(snap.lens_status[1] as u8);
     w.put_u8(snap.lens_status[2] as u8);
@@ -48,18 +48,18 @@ pub fn write_telemetry_to_buf(snap: &TelemetrySnapshot, out: &mut [u8]) -> usize
     w.put_u8(if snap.has_target { 1 } else { 0 });
     w.put_u8(snap.depth_source as u8);
 
-    // 8..14: thermal, trail_len, cand_len, pad, target_class_id(i16)
+    // 8..16
     w.put_u8(snap.thermal_status);
     let trail_len = snap.trail.len().min(MAX_TRAIL_POINTS) as u8;
     let cand_len = snap.candidates.len().min(MAX_CANDIDATE_DETECTIONS) as u8;
     w.put_u8(trail_len);
     w.put_u8(cand_len);
-    w.put_u8(0);
+    w.put_u8(snap.active_cam_count);
     w.put_i16(snap.target_class_id);
     w.put_u8(0);
     w.put_u8(0);
 
-    // 16..20: dropped_frames
+    // 16..20
     w.put_u32(snap.dropped_frames);
 
     // 20..36: target_box_main
@@ -74,14 +74,18 @@ pub fn write_telemetry_to_buf(snap: &TelemetrySnapshot, out: &mut [u8]) -> usize
     w.put_f32(snap.target_box_uw.w);
     w.put_f32(snap.target_box_uw.h);
 
-    // 52..72: target telemetry
+    // 52..60: predicted_lead_pt
+    w.put_f32(snap.predicted_lead_pt.x);
+    w.put_f32(snap.predicted_lead_pt.y);
+
+    // 60..80: target telemetry
     w.put_f32(snap.distance_m);
     w.put_f32(snap.speed_mps);
     w.put_f32(snap.azimuth_deg);
     w.put_f32(snap.elevation_deg);
     w.put_f32(snap.confidence);
 
-    // 72..92: system telemetry
+    // 80..100: system telemetry
     w.put_f32(snap.lens_fps[0]);
     w.put_f32(snap.lens_fps[1]);
     w.put_f32(snap.lens_fps[2]);
@@ -94,7 +98,7 @@ pub fn write_telemetry_to_buf(snap: &TelemetrySnapshot, out: &mut [u8]) -> usize
         w.put_f32(pt.y);
     }
 
-    // candidate detections (24 bytes each: cx, cy, w, h, conf, class_id as f32)
+    // candidate detections
     for det in snap.candidates.iter().take(MAX_CANDIDATE_DETECTIONS) {
         w.put_f32(det.bbox.cx);
         w.put_f32(det.bbox.cy);

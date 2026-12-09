@@ -55,6 +55,7 @@ pub extern "system" fn Java_com_example_multicamtracker_jni_NativeTrackerBridge_
 }
 
 #[no_mangle]
+#[allow(clippy::too_many_arguments)]
 pub extern "system" fn Java_com_example_multicamtracker_jni_NativeTrackerBridge_nativeConfigureLens(
     env: JNIEnv,
     _class: JClass,
@@ -126,6 +127,32 @@ pub extern "system" fn Java_com_example_multicamtracker_jni_NativeTrackerBridge_
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_example_multicamtracker_jni_NativeTrackerBridge_nativeSetClassFilter(
+    _env: JNIEnv,
+    _class: JClass,
+    handle_ptr: jlong,
+    filter_code: jint,
+) {
+    with_handle(handle_ptr, |engine| {
+        engine.set_class_filter(filter_code.clamp(0, 4) as u8);
+    });
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_multicamtracker_jni_NativeTrackerBridge_nativeSetGyro(
+    _env: JNIEnv,
+    _class: JClass,
+    handle_ptr: jlong,
+    gx: jfloat,
+    gy: jfloat,
+    gz: jfloat,
+) {
+    with_handle(handle_ptr, |engine| {
+        engine.set_gyro(gx, gy, gz);
+    });
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_example_multicamtracker_jni_NativeTrackerBridge_nativeSetTargetTap(
     _env: JNIEnv,
     _class: JClass,
@@ -150,6 +177,7 @@ pub extern "system" fn Java_com_example_multicamtracker_jni_NativeTrackerBridge_
 }
 
 #[no_mangle]
+#[allow(clippy::too_many_arguments)]
 pub extern "system" fn Java_com_example_multicamtracker_jni_NativeTrackerBridge_nativeSubmitYPlane(
     env: JNIEnv,
     _class: JClass,
@@ -179,11 +207,7 @@ pub extern "system" fn Java_com_example_multicamtracker_jni_NativeTrackerBridge_
     let role = LensRole::from_u8(role_id as u8);
     let rotation_deg = with_handle(handle_ptr, |e| e.lens_orientation(role)).unwrap_or(90);
 
-    // 세로(Portrait) 비율에 맞춰 회전 다운샘플링
-    let (dst_w, dst_h) = match role {
-        LensRole::UltraWide => (120, 160),
-        _ => (112, 200),
-    };
+    let (dst_w, dst_h) = (120, 160);
     let luma = LumaFrame::from_y_plane_rotated(
         y_slice,
         width.max(1) as usize,
@@ -211,8 +235,6 @@ pub extern "system" fn Java_com_example_multicamtracker_jni_NativeTrackerBridge_
     });
 }
 
-/// YUV_420_888 -> 세로 정방향 320x320 Letterbox RGB Float32 텐서 고속 변환 (Rust Rayon)
-/// out_letterbox_meta: [scale, pad_x, pad_y, upright_w, upright_h]
 #[no_mangle]
 #[allow(clippy::too_many_arguments)]
 pub extern "system" fn Java_com_example_multicamtracker_jni_NativeTrackerBridge_nativePrepareYoloTensor(
@@ -268,7 +290,6 @@ pub extern "system" fn Java_com_example_multicamtracker_jni_NativeTrackerBridge_
     let _ = env.set_float_array_region(&out_meta_arr, 0, &meta_out);
 }
 
-/// ONNX Runtime YOLOv8 출력 텐서 [1, 84, N] -> Rust 디코딩 + NMS + 칼만/핸드오버 융합
 #[no_mangle]
 #[allow(clippy::too_many_arguments)]
 pub extern "system" fn Java_com_example_multicamtracker_jni_NativeTrackerBridge_nativeIngestYoloOutput(

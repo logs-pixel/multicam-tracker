@@ -23,6 +23,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.multicamtracker.ui.CameraPreviewSurface
 import com.example.multicamtracker.ui.TelemetryHudOverlay
 import com.example.multicamtracker.ui.TrackerViewModel
+import com.example.multicamtracker.ui.TrackingCanvasOverlay
 
 class MainActivity : ComponentActivity() {
     private val viewModel: TrackerViewModel by viewModels()
@@ -53,20 +54,50 @@ class MainActivity : ComponentActivity() {
             if (hasPermission) {
                 val telemetry by viewModel.telemetry.collectAsStateWithLifecycle()
                 val autoLens by viewModel.autoLensSwitch.collectAsStateWithLifecycle()
+                val classFilter by viewModel.classFilter.collectAsStateWithLifecycle()
+                val showRadar by viewModel.showRadar.collectAsStateWithLifecycle()
+                val showLead by viewModel.showLeadPoint.collectAsStateWithLifecycle()
+                val isRecording by viewModel.isRecording.collectAsStateWithLifecycle()
+                val recordedSamples by viewModel.recordedSamples.collectAsStateWithLifecycle()
+                val statusBanner by viewModel.statusBanner.collectAsStateWithLifecycle()
                 val errorMsg by viewModel.errorMessage.collectAsStateWithLifecycle()
 
                 Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
-                    CameraPreviewSurface(
-                        onSurfaceReady = viewModel::onPreviewSurfaceReady,
-                        onSurfaceDestroyed = viewModel::onPreviewSurfaceDestroyed,
-                        onTapNormalized = viewModel::onPreviewTapped
-                    )
+                    // 4:3 네이티브 센서 버퍼를 세로 3:4 비율 컨테이너에 왜곡 없이 1:1 매핑
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .fillMaxWidth()
+                            .aspectRatio(3f / 4f)
+                    ) {
+                        CameraPreviewSurface(
+                            onSurfaceReady = viewModel::onPreviewSurfaceReady,
+                            onSurfaceDestroyed = viewModel::onPreviewSurfaceDestroyed,
+                            onTapNormalized = viewModel::onPreviewTapped
+                        )
+                        TrackingCanvasOverlay(
+                            telemetry = telemetry,
+                            showLeadPoint = showLead
+                        )
+                    }
+
+                    // 전체 화면 상/하단 HUD 및 우측 레이더 미니맵
                     TelemetryHudOverlay(
                         telemetry = telemetry,
                         autoLensSwitch = autoLens,
+                        classFilter = classFilter,
+                        showRadar = showRadar,
+                        showLeadPoint = showLead,
+                        isRecording = isRecording,
+                        recordedSamples = recordedSamples,
+                        statusBanner = statusBanner,
                         errorMessage = errorMsg,
                         onSelectAuto = { viewModel.setLensControl(auto = true) },
                         onSelectLens = { role -> viewModel.setLensControl(auto = false, manualRole = role) },
+                        onSelectFilter = viewModel::setClassFilter,
+                        onToggleRadar = viewModel::toggleRadar,
+                        onToggleLead = viewModel::toggleLeadPoint,
+                        onToggleRecording = viewModel::toggleRecording,
                         onClearTarget = viewModel::clearTarget
                     )
                 }

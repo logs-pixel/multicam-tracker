@@ -20,11 +20,20 @@ enum class DepthSource(val code: Int, val label: String) {
     NONE(0, "N/A"),
     STEREO(1, "STEREO"),
     FOCUS(2, "AF-DIST"),
-    PINHOLE(3, "PINHOLE");
+    PINHOLE(3, "PINHOLE"),
+    TRICAM_FUSED(4, "3-CAM");
 
     companion object {
         fun fromCode(code: Int): DepthSource = entries.firstOrNull { it.code == code } ?: NONE
     }
+}
+
+enum class ClassFilter(val code: Int, val label: String) {
+    ALL(0, "전체"),
+    PERSON(1, "사람"),
+    VEHICLE(2, "차량"),
+    ANIMAL(3, "동물"),
+    OBJECT(4, "사물");
 }
 
 data class NormBBox(
@@ -34,7 +43,7 @@ data class NormBBox(
     val h: Float = 0f
 )
 
-data class TrailPt(val x: Float, val y: Float)
+data class TrailPt(val x: Float = 0.5f, val y: Float = 0.5f)
 
 data class CandidateBox(
     val bbox: NormBBox,
@@ -46,9 +55,10 @@ object CocoLabels {
     private val map = mapOf(
         0 to "사람", 1 to "자전거", 2 to "자동차", 3 to "오토바이", 4 to "비행기",
         5 to "버스", 6 to "기차", 7 to "트럭", 8 to "보트", 14 to "새",
-        15 to "고양이", 16 to "강아지", 24 to "백팩", 26 to "가방", 39 to "병",
-        41 to "컵", 56 to "의자", 57 to "소파", 60 to "테이블", 62 to "모니터",
-        63 to "노트북", 64 to "마우스", 66 to "키보드", 67 to "스마트폰", 73 to "책"
+        15 to "고양이", 16 to "강아지", 17 to "말", 18 to "양", 19 to "소",
+        24 to "백팩", 26 to "가방", 39 to "병", 41 to "컵", 56 to "의자",
+        57 to "소파", 60 to "테이블", 62 to "모니터", 63 to "노트북",
+        64 to "마우스", 66 to "키보드", 67 to "스마트폰", 73 to "책"
     )
     fun nameFor(classId: Int): String = if (classId < 0) "타겟" else map[classId] ?: "객체#$classId"
 }
@@ -59,14 +69,16 @@ data class TelemetrySnapshot(
     val teleStatus: TrackStatus = TrackStatus.STANDBY,
     val activeMainLens: LensRole = LensRole.WIDE,
     val recommendedMainLens: LensRole = LensRole.WIDE,
-    val streamMode: Int = 3,
+    val streamMode: Int = 4,
     val hasTarget: Boolean = false,
     val targetClassId: Int = -1,
     val depthSource: DepthSource = DepthSource.NONE,
     val thermalStatus: Int = 0,
+    val activeCamCount: Int = 0,
     val droppedFrames: Int = 0,
     val mainBox: NormBBox = NormBBox(),
     val uwBox: NormBBox = NormBBox(),
+    val predictedLeadPt: TrailPt = TrailPt(),
     val distanceM: Float = 0f,
     val speedMps: Float = 0f,
     val azimuthDeg: Float = 0f,
@@ -85,6 +97,7 @@ data class TelemetrySnapshot(
             buf.order(ByteOrder.LITTLE_ENDIAN)
             buf.rewind()
 
+            // 0..8
             val sUw = TrackStatus.fromCode(buf.get().toInt() and 0xFF)
             val sWide = TrackStatus.fromCode(buf.get().toInt() and 0xFF)
             val sTele = TrackStatus.fromCode(buf.get().toInt() and 0xFF)
@@ -94,24 +107,32 @@ data class TelemetrySnapshot(
             val hasTarget = (buf.get().toInt() and 0xFF) != 0
             val depthSource = DepthSource.fromCode(buf.get().toInt() and 0xFF)
 
+            // 8..16
             val thermal = buf.get().toInt() and 0xFF
             val trailLen = (buf.get().toInt() and 0xFF).coerceAtMost(24)
-            val candLen = (buf.get().toInt() and 0xFF).coerceAtMost(8)
-            buf.get() // pad
+            val candLen = (buf.get().toInt() and 0xFF).coerceAtMost(10)
+            val activeCamCount = buf.get().toInt() and 0xFF
             val targetClassId = buf.short.toInt()
             buf.get(); buf.get() // pad
 
+            // 16..20
             val dropped = buf.int
 
+            // 20..36
             val mainBox = NormBBox(buf.float, buf.float, buf.float, buf.float)
+            // 36..52
             val uwBox = NormBBox(buf.float, buf.float, buf.float, buf.float)
+            // 52..60
+            val leadPt = TrailPt(buf.float, buf.float)
 
+            // 60..80
             val distM = buf.float
             val speed = buf.float
             val az = buf.float
             val el = buf.float
             val conf = buf.float
 
+            // 80..100
             val uwFps = buf.float
             val wideFps = buf.float
             val teleFps = buf.float
@@ -145,9 +166,11 @@ data class TelemetrySnapshot(
                 targetClassId = targetClassId,
                 depthSource = depthSource,
                 thermalStatus = thermal,
+                activeCamCount = activeCamCount,
                 droppedFrames = dropped,
                 mainBox = mainBox,
                 uwBox = uwBox,
+                predictedLeadPt = leadPt,
                 distanceM = distM,
                 speedMps = speed,
                 azimuthDeg = az,

@@ -16,8 +16,8 @@ jobs:
     runs-on: ubuntu-latest
     env:
       NDK_VERSION: "27.2.12479018"
-      APK_TAG: "v0.2.0"
-      APK_NAME: "multicam-tracker-v0.2.0-arm64.apk"
+      APK_TAG: "v0.3.0"
+      APK_NAME: "multicam-tracker-v0.3.0-arm64.apk"
 
     steps:
       - name: Checkout repository
@@ -37,11 +37,11 @@ jobs:
           "${SDKMANAGER}" "platforms;android-35" "build-tools;35.0.0" "ndk;${NDK_VERSION}"
           echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
 
-      - name: Export YOLOv8n ONNX (320x320) for Android
+      - name: Export YOLOv8n ONNX (640x640) for Android
         run: |
           python3 -m pip install --quiet --index-url https://download.pytorch.org/whl/cpu torch torchvision
           python3 -m pip install --quiet ultralytics onnx
-          python3 -c "from ultralytics import YOLO; m = YOLO('yolov8n.pt'); m.export(format='onnx', imgsz=320, opset=12, simplify=False)"
+          python3 -c "from ultralytics import YOLO; m = YOLO('yolov8n.pt'); m.export(format='onnx', imgsz=640, opset=12, simplify=False)"
           mkdir -p android-app/app/src/main/assets/models
           cp yolov8n.onnx android-app/app/src/main/assets/models/yolov8n.onnx
           ls -lh android-app/app/src/main/assets/models/yolov8n.onnx
@@ -84,19 +84,19 @@ jobs:
       - name: Upload APK build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: multicam-tracker-apk-v0.2.0
+          name: multicam-tracker-apk-v0.3.0
           path: ${{ env.APK_NAME }}
 
       - name: Publish GitHub Release with APK
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.APK_TAG }}
-          name: MultiCam Tracker ${{ env.APK_TAG }} (YOLOv8n + NNAPI)
+          name: MultiCam Tracker ${{ env.APK_TAG }} (3-CAM + YOLOv8n 640 + ByteTrack/Re-ID)
           body: |
-            Android 13+ (arm64-v8a) 3중 물리 카메라 실시간 물체 추적 앱 v0.2.0 APK입니다.
-            - YOLOv8n (320x320 ONNX) 모델 내장 + ONNX Runtime NNAPI(NPU)/XNNPACK 가속 추론
-            - 카메라 센서 90도 회전 보정 (세로 화면 터치 좌표 1:1 정밀 매칭)
-            - Rust 고속 병렬 YUV→RGB 텐서 변환, NMS 디코딩, 클래스 기반 핀홀 거리 보정
-            - 실시간 YOLO 후보 박스 표시 및 터치 자동 스냅(Lock-on)
+            Android 13+ (arm64-v8a) 3중 물리 카메라 실시간 물체 추적 앱 v0.3.0 APK입니다.
+            - 3개 물리 카메라(초광각·광각·망원) 동시 오픈(4-스트림/3-스트림 자동 폴백) 및 3-렌즈 멀티-베이스라인 거리 융합
+            - TextureView + 3:4 네이티브 센서 비율 1:1 매핑으로 화면 납작함(왜곡) 완벽 해소
+            - YOLOv8n 640×640 고정밀 추론 + ByteTrack 2단계 재매칭 + Luma/HOG 외형 Re-ID
+            - 자이로스코프 각속도 보정 속도 계산, 0.8초 예측 리드 포인트, 탑뷰 레이더 미니맵, 클래스 필터, CSV 텔레메트리 기록
           files: ${{ env.APK_NAME }}
           make_latest: true

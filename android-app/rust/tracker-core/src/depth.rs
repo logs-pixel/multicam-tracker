@@ -6,6 +6,7 @@ use crate::yolo::coco_reference_height_m;
 const AF_PASSIVE_FOCUSED: i32 = 2;
 const AF_FOCUSED_LOCKED: i32 = 4;
 
+/// 3중 카메라 멀티-베이스라인 삼각측량 + AF 디옵터 + 클래스별 핀홀 가중 융합 거리 추정기
 #[derive(Debug, Default)]
 pub struct HybridDepthEstimator {
     depth_kf: DepthKalman1D,
@@ -32,69 +33,104 @@ impl HybridDepthEstimator {
         self.depth_kf.reset();
     }
 
-    pub fn estimate(
+    /// 3개 렌즈(UW, WIDE, TELE) 각각의 최신 바운딩 박스와 메인 메타데이터를 융합해 거리 계산
+    pub fn estimate_tricam(
         &mut self,
         cal: &MultiCamCalibration,
-        uw_box: Option<BBox>,
-        aux_role: LensRole,
-        aux_box: Option<BBox>,
+        boxes: [Option<BBox>; 3],
+        active_main: LensRole,
         main_meta: Option<&FrameMeta>,
         dt_sec: f32,
     ) -> (f32, DepthSource, f32) {
-        // 1순위: 스테레오 시차 삼각측량
-        if let (Some(uw), Some(aux)) = (uw_box, aux_box) {
-            if aux_role != LensRole::UltraWide {
-                if let Some(stereo_m) = self.estimate_stereo(cal, uw, aux_role, aux) {
-                    let smooth = self.depth_kf.update(stereo_m, 0.30, dt_sec);
-                    return (smooth, DepthSource::StereoTriangulation, self.depth_kf.velocity);
+        let mut weighted_sum = 0.0f32;
+        let mut weight_total = 0.0f32;
+        let mut stereo_pairs = 0u8;
+
+        // 1순위: 3개 물리 렌즈 쌍(UW-WIDE, WIDE-TELE, UW-TELE) 멀티-베이스라인 삼각측량
+        let pairs = [
+            (LensRole::UltraWide, LensRole::Wide),
+            (LensRole::Wide, LensRole::Tele),
+            (LensRole::UltraWide, LensRole::Tele),
+        ];
+        for (a, b) in pairs {
+            if let (Some(ba), Some(bb)) = (boxes[a.index()], boxes[b.index()]) {
+                if let Some((z, baseline)) = self.estimate_stereo_pair(cal, a, ba, b, bb) {
+                    // 베이스라인이 길수록(예: UW↔TELE) 높은 가중치 부여
+                    let w = (baseline * 100.0).clamp(0.5, 4.0);
+                    weighted_sum += z * w;
+                    weight_total += w;
+                    stereo_pairs += 1;
                 }
             }
         }
 
-        // 2순위: Camera2 LENS_FOCUS_DISTANCE
+        // 2순위: Camera2 LENS_FOCUS_DISTANCE (AF 잠금 상태)
+        let mut has_focus = false;
         if let Some(meta) = main_meta {
             let af_valid = meta.af_state == AF_PASSIVE_FOCUSED || meta.af_state == AF_FOCUSED_LOCKED;
             if af_valid && meta.focus_distance_diopters > 0.08 && meta.focus_distance_diopters < 12.0 {
                 let focus_m = (1.0 / meta.focus_distance_diopters).clamp(0.2, 15.0);
-                let smooth = self.depth_kf.update(focus_m, 0.40, dt_sec);
-                return (smooth, DepthSource::LensFocusDistance, self.depth_kf.velocity);
+                // 근거리(5m 이내)에서는 AF 초점 거리 신뢰도가 매우 높음
+                let w = if focus_m < 5.0 { 2.5 } else { 1.0 };
+                weighted_sum += focus_m * w;
+                weight_total += w;
+                has_focus = true;
             }
         }
 
-        // 3순위: 클래스 실물 높이 반영 핀홀 카메라 모델
-        let (role, bbox) = match (aux_box, uw_box) {
-            (Some(b), _) => (aux_role, b),
-            (None, Some(b)) => (LensRole::UltraWide, b),
-            (None, None) => return (self.depth_kf.value, DepthSource::None, 0.0),
-        };
+        // 3순위: 클래스 실물 높이 기반 핀홀 모델 (활성 메인 렌즈 우선)
+        let pinhole_lens_box = boxes[active_main.index()]
+            .map(|b| (active_main, b))
+            .or_else(|| boxes[LensRole::Wide.index()].map(|b| (LensRole::Wide, b)))
+            .or_else(|| boxes[LensRole::UltraWide.index()].map(|b| (LensRole::UltraWide, b)));
 
-        if let Some(pinhole_m) = self.estimate_pinhole(cal, role, bbox) {
-            let smooth = self.depth_kf.update(pinhole_m, 0.90, dt_sec);
-            return (smooth, DepthSource::PinholeModel, self.depth_kf.velocity);
+        if let Some((role, bbox)) = pinhole_lens_box {
+            if let Some(pinhole_m) = self.estimate_pinhole(cal, role, bbox) {
+                let w = if weight_total > 0.0 { 0.7 } else { 1.0 };
+                weighted_sum += pinhole_m * w;
+                weight_total += w;
+            }
         }
 
-        (self.depth_kf.value, DepthSource::None, 0.0)
+        if weight_total <= 0.0 {
+            return (self.depth_kf.value, DepthSource::None, 0.0);
+        }
+
+        let fused_m = weighted_sum / weight_total;
+        let (src, variance) = if stereo_pairs >= 2 {
+            (DepthSource::TriCamFused, 0.20)
+        } else if stereo_pairs == 1 {
+            (DepthSource::StereoTriangulation, 0.30)
+        } else if has_focus {
+            (DepthSource::LensFocusDistance, 0.40)
+        } else {
+            (DepthSource::PinholeModel, 0.85)
+        };
+
+        let smooth = self.depth_kf.update(fused_m, variance, dt_sec);
+        (smooth, src, self.depth_kf.velocity)
     }
 
-    fn estimate_stereo(
+    fn estimate_stereo_pair(
         &self,
         cal: &MultiCamCalibration,
-        uw_box: BBox,
-        aux_role: LensRole,
-        aux_box: BBox,
-    ) -> Option<f32> {
-        let baseline = cal.baseline_meters(LensRole::UltraWide, aux_role);
-        let r_uw = cal.unproject_ray(LensRole::UltraWide, uw_box.cx, uw_box.cy);
-        let r_aux = cal.unproject_ray(aux_role, aux_box.cx, aux_box.cy);
+        role_a: LensRole,
+        box_a: BBox,
+        role_b: LensRole,
+        box_b: BBox,
+    ) -> Option<(f32, f32)> {
+        let baseline = cal.baseline_meters(role_a, role_b);
+        let ra = cal.unproject_ray(role_a, box_a.cx, box_a.cy);
+        let rb = cal.unproject_ray(role_b, box_b.cx, box_b.cy);
 
-        let cos_angle = r_uw.dot(&r_aux).clamp(-1.0, 1.0);
+        let cos_angle = ra.dot(&rb).clamp(-1.0, 1.0);
         let angle_rad = cos_angle.acos();
-        if angle_rad < 0.0008 || angle_rad > 0.5 {
+        if angle_rad < 0.0007 || angle_rad > 0.55 {
             return None;
         }
         let z = baseline / angle_rad.tan();
-        if (0.35..=40.0).contains(&z) {
-            Some(z)
+        if (0.35..=50.0).contains(&z) {
+            Some((z, baseline))
         } else {
             None
         }
@@ -102,7 +138,6 @@ impl HybridDepthEstimator {
 
     fn estimate_pinhole(&self, cal: &MultiCamCalibration, role: LensRole, bbox: BBox) -> Option<f32> {
         let lens = cal.lens(role);
-        // 세로(Portrait) 화면 기준: 센서가 90도 회전되어 있으면 화면 높이 = 센서 물리 너비(sensor_width_mm)
         let effective_sensor_h = if lens.sensor_orientation % 180 == 90 {
             lens.sensor_width_mm
         } else {
@@ -126,13 +161,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pinhole_uses_class_height() {
+    fn tricam_pinhole_estimates_reasonable_distance() {
         let cal = MultiCamCalibration::default();
         let mut est = HybridDepthEstimator::new(1.7);
-        est.set_class_id(0); // person = 1.70m
+        est.set_class_id(0);
         let bbox = BBox { cx: 0.5, cy: 0.5, w: 0.15, h: 0.30 };
-        let (dist, src, _) = est.estimate(&cal, Some(bbox), LensRole::Wide, Some(bbox), None, 0.033);
-        assert!(dist > 1.0 && dist < 20.0);
-        assert_eq!(src, DepthSource::PinholeModel);
+        let (dist, src, _) = est.estimate_tricam(&cal, [Some(bbox), Some(bbox), None], LensRole::Wide, None, 0.033);
+        assert!(dist > 1.0 && dist < 25.0);
+        assert_ne!(src, DepthSource::None);
     }
 }

@@ -37,6 +37,40 @@ pub enum DepthSource {
     StereoTriangulation = 1,
     LensFocusDistance = 2,
     PinholeModel = 3,
+    TriCamFused = 4,
+}
+
+/// 클래스 필터 모드 (0=전체, 1=사람, 2=차량, 3=동물, 4=사물)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ClassFilter {
+    All = 0,
+    Person = 1,
+    Vehicle = 2,
+    Animal = 3,
+    Object = 4,
+}
+
+impl ClassFilter {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Person,
+            2 => Self::Vehicle,
+            3 => Self::Animal,
+            4 => Self::Object,
+            _ => Self::All,
+        }
+    }
+
+    pub fn allows(self, class_id: i16) -> bool {
+        match self {
+            Self::All => true,
+            Self::Person => class_id == 0,
+            Self::Vehicle => matches!(class_id, 1..=8),
+            Self::Animal => matches!(class_id, 14..=23),
+            Self::Object => !matches!(class_id, 0..=8 | 14..=23),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -70,11 +104,7 @@ impl BBox {
         let y2 = (self.cy + self.h * 0.5).min(other.cy + other.h * 0.5);
         let inter = (x2 - x1).max(0.0) * (y2 - y1).max(0.0);
         let union = self.w * self.h + other.w * other.h - inter;
-        if union <= 1e-6 {
-            0.0
-        } else {
-            inter / union
-        }
+        if union <= 1e-6 { 0.0 } else { inter / union }
     }
 
     pub fn contains_point(&self, x: f32, y: f32) -> bool {
@@ -97,11 +127,8 @@ pub struct LensCalibration {
     pub sensor_height_mm: f32,
     pub hfov_deg: f32,
     pub vfov_deg: f32,
-    /// [fx, fy, cx, cy, s] (active_array 기준 픽셀)
     pub intrinsic: [f32; 5],
-    /// [qx, qy, qz, qw]
     pub pose_rotation: [f32; 4],
-    /// [tx, ty, tz] (미터)
     pub pose_translation: [f32; 3],
     pub active_w: u32,
     pub active_h: u32,
@@ -147,7 +174,7 @@ pub struct TrailPoint {
 }
 
 pub const MAX_TRAIL_POINTS: usize = 24;
-pub const MAX_CANDIDATE_DETECTIONS: usize = 8;
+pub const MAX_CANDIDATE_DETECTIONS: usize = 10;
 
 #[derive(Debug, Clone)]
 pub struct TelemetrySnapshot {
@@ -159,6 +186,8 @@ pub struct TelemetrySnapshot {
     pub target_class_id: i16,
     pub target_box_main: BBox,
     pub target_box_uw: BBox,
+    /// 0.8초 뒤 예측 위치 (리드 포인트, 정규화 좌표)
+    pub predicted_lead_pt: TrailPoint,
     pub distance_m: f32,
     pub depth_source: DepthSource,
     pub speed_mps: f32,
@@ -170,6 +199,7 @@ pub struct TelemetrySnapshot {
     pub jni_latency_ms: f32,
     pub dropped_frames: u32,
     pub thermal_status: u8,
+    pub active_cam_count: u8,
     pub trail: Vec<TrailPoint>,
     pub candidates: Vec<Detection>,
 }
@@ -180,11 +210,12 @@ impl Default for TelemetrySnapshot {
             lens_status: [TrackStatus::Standby; 3],
             active_main_lens: LensRole::Wide,
             recommended_main_lens: LensRole::Wide,
-            stream_mode: 3,
+            stream_mode: 4,
             has_target: false,
             target_class_id: -1,
             target_box_main: BBox::default(),
             target_box_uw: BBox::default(),
+            predicted_lead_pt: TrailPoint { x: 0.5, y: 0.5 },
             distance_m: 0.0,
             depth_source: DepthSource::None,
             speed_mps: 0.0,
@@ -196,6 +227,7 @@ impl Default for TelemetrySnapshot {
             jni_latency_ms: 0.0,
             dropped_frames: 0,
             thermal_status: 0,
+            active_cam_count: 0,
             trail: Vec::with_capacity(MAX_TRAIL_POINTS),
             candidates: Vec::with_capacity(MAX_CANDIDATE_DETECTIONS),
         }

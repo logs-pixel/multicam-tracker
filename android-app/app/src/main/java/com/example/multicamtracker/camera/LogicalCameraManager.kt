@@ -35,32 +35,36 @@ class LogicalCameraManager(
 ) {
     companion object {
         private const val TAG = "LogicalCameraMgr"
-        const val UW_WIDTH = 640
-        const val UW_HEIGHT = 480
-        const val AUX_WIDTH = 1280
-        const val AUX_HEIGHT = 720
+        // 모든 물리 센서와 4:3 네이티브 비율을 일치시켜 화면 찌그러짐(납작함) 원천 차단
+        const val PREVIEW_WIDTH = 1440
+        const val PREVIEW_HEIGHT = 1080
+        const val YUV_WIDTH = 640
+        const val YUV_HEIGHT = 480
         private const val MIN_SWITCH_INTERVAL_MS = 1200L
     }
 
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
-    private val metadataBuffer = MetadataRingBuffer(capacity = 48)
+    private val metadataBuffer = MetadataRingBuffer(capacity = 64)
 
     private var ctrlThread: HandlerThread? = null
     private var ctrlHandler: Handler? = null
     private var uwThread: HandlerThread? = null
     private var uwHandler: Handler? = null
-    private var auxThread: HandlerThread? = null
-    private var auxHandler: Handler? = null
+    private var wideThread: HandlerThread? = null
+    private var wideHandler: Handler? = null
+    private var teleThread: HandlerThread? = null
+    private var teleHandler: Handler? = null
 
     private var cameraDevice: CameraDevice? = null
     private var captureSession: CameraCaptureSession? = null
     private var uwReader: ImageReader? = null
-    private var auxReader: ImageReader? = null
+    private var wideReader: ImageReader? = null
+    private var teleReader: ImageReader? = null
     private var previewSurface: Surface? = null
 
     @Volatile var rig: LogicalCameraRig? = null
         private set
-    @Volatile var currentStreamMode: StreamMode = StreamMode.TRIPLE_STREAM
+    @Volatile var currentStreamMode: StreamMode = StreamMode.ALL_THREE_QUAD
         private set
     @Volatile var activeMainRole: LensRole = LensRole.WIDE
         private set
@@ -105,7 +109,7 @@ class LogicalCameraManager(
                 .filter {
                     it.first != uwCandidate.first &&
                         it.first != wideCandidate.first &&
-                        it.third > wideCandidate.third * 1.5f
+                        it.third > wideCandidate.third * 1.4f
                 }
                 .minByOrNull { abs(it.third - 85.0f) }
 
@@ -140,7 +144,7 @@ class LogicalCameraManager(
             object : CameraDevice.StateCallback() {
                 override fun onOpened(device: CameraDevice) {
                     cameraDevice = device
-                    configureSession(preferTripleStream = true)
+                    configureSession(preferredMode = StreamMode.ALL_THREE_QUAD)
                 }
 
                 override fun onDisconnected(device: CameraDevice) {
@@ -171,102 +175,147 @@ class LogicalCameraManager(
         lastSwitchElapsedMs = now
         activeMainRole = targetRole
         ctrlHandler?.post {
-            configureSession(preferTripleStream = (currentStreamMode == StreamMode.TRIPLE_STREAM))
+            configureSession(preferredMode = currentStreamMode)
             isSwitching.set(false)
         }
     }
 
-    private fun configureSession(preferTripleStream: Boolean) {
+    /**
+     * 3개 물리 카메라 동시 오픈을 최우선으로 시도하고, 기기 ISP 한계에 따라 단계적 폴백:
+     * ALL_THREE_QUAD (4스트림: Preview + UW + WIDE + TELE)
+     *   -> ALL_THREE_TRIPLE (3스트림: Preview + UW + 나머지 1개 물리렌즈)
+     *   -> DUAL_STREAM_FALLBACK (2스트림: Preview + UW)
+     */
+    private fun configureSession(preferredMode: StreamMode) {
         val device = cameraDevice ?: return
         val currentRig = rig ?: return
         val surface = previewSurface ?: return
         val handler = ctrlHandler ?: return
 
         closeSessionOnly()
-        setupImageReaders(enableAux = preferTripleStream)
 
-        val uwProfile = currentRig.ultraWide
-        val mainProfile = currentRig.profileFor(activeMainRole)
-
-        val uwConfig = OutputConfiguration(uwReader!!.surface).apply {
-            setPhysicalCameraId(uwProfile.physicalId)
-        }
-        val previewConfig = OutputConfiguration(surface).apply {
-            setPhysicalCameraId(mainProfile.physicalId)
+        val hasTele = currentRig.tele != null
+        val candidateModes = when (preferredMode) {
+            StreamMode.ALL_THREE_QUAD -> if (hasTele) {
+                listOf(StreamMode.ALL_THREE_QUAD, StreamMode.ALL_THREE_TRIPLE, StreamMode.DUAL_STREAM_FALLBACK)
+            } else {
+                listOf(StreamMode.ALL_THREE_TRIPLE, StreamMode.DUAL_STREAM_FALLBACK)
+            }
+            StreamMode.ALL_THREE_TRIPLE -> listOf(StreamMode.ALL_THREE_TRIPLE, StreamMode.DUAL_STREAM_FALLBACK)
+            StreamMode.DUAL_STREAM_FALLBACK -> listOf(StreamMode.DUAL_STREAM_FALLBACK)
         }
 
         val executor = Executor { cmd -> handler.post(cmd) }
-        val stateCallback = createSessionCallback(device, uwProfile, mainProfile, preferTripleStream)
 
-        if (preferTripleStream && auxReader != null) {
-            val auxConfig = OutputConfiguration(auxReader!!.surface).apply {
-                setPhysicalCameraId(mainProfile.physicalId)
-            }
-            val tripleSessionConfig = SessionConfiguration(
+        for (mode in candidateModes) {
+            setupImageReaders(mode, hasTele)
+            val configs = buildOutputConfigs(currentRig, surface, mode)
+            val nextFallback = candidateModes.getOrNull(candidateModes.indexOf(mode) + 1)
+            val callback = createSessionCallback(device, currentRig, mode, nextFallback)
+            val sessionConfig = SessionConfiguration(
                 SessionConfiguration.SESSION_REGULAR,
-                listOf(uwConfig, previewConfig, auxConfig),
+                configs,
                 executor,
-                stateCallback
+                callback
             )
 
-            val supported = runCatching {
-                device.isSessionConfigurationSupported(tripleSessionConfig)
-            }.getOrDefault(false)
+            val supported = if (mode == StreamMode.DUAL_STREAM_FALLBACK) {
+                true
+            } else {
+                runCatching { device.isSessionConfigurationSupported(sessionConfig) }.getOrDefault(false)
+            }
 
             if (supported) {
-                currentStreamMode = StreamMode.TRIPLE_STREAM
-                runCatching { device.createCaptureSession(tripleSessionConfig) }
-                    .onFailure {
-                        Log.w(TAG, "3-스트림 세션 생성 예외 -> 2-스트림 폴백", it)
-                        fallbackToDualStream(device, uwConfig, previewConfig, uwProfile, mainProfile, executor)
-                    }
-                return
+                currentStreamMode = mode
+                val created = runCatching { device.createCaptureSession(sessionConfig) }
+                if (created.isSuccess) {
+                    Log.i(TAG, "세션 구성 시도: ${mode.label} (activeMain=${activeMainRole.label})")
+                    return
+                } else {
+                    Log.w(TAG, "${mode.label} 세션 생성 예외 -> 다음 모드 폴백", created.exceptionOrNull())
+                }
+            } else {
+                Log.w(TAG, "${mode.label} 미지원(ISP 제한) -> 다음 모드 시도")
+            }
+        }
+        frameSink.onCameraError("사용 가능한 카메라 스트림 구성을 찾지 못했습니다.")
+    }
+
+    private fun buildOutputConfigs(
+        rig: LogicalCameraRig,
+        preview: Surface,
+        mode: StreamMode
+    ): List<OutputConfiguration> {
+        val list = mutableListOf<OutputConfiguration>()
+        val mainProfile = rig.profileFor(activeMainRole)
+
+        // 1) 메인 프리뷰 Surface
+        list += OutputConfiguration(preview).apply {
+            setPhysicalCameraId(mainProfile.physicalId)
+        }
+        // 2) 초광각 상시 YUV
+        uwReader?.surface?.let { s ->
+            list += OutputConfiguration(s).apply {
+                setPhysicalCameraId(rig.ultraWide.physicalId)
             }
         }
 
-        fallbackToDualStream(device, uwConfig, previewConfig, uwProfile, mainProfile, executor)
-    }
-
-    private fun fallbackToDualStream(
-        device: CameraDevice,
-        uwConfig: OutputConfiguration,
-        previewConfig: OutputConfiguration,
-        uwProfile: PhysicalLensProfile,
-        mainProfile: PhysicalLensProfile,
-        executor: Executor
-    ) {
-        auxReader?.close()
-        auxReader = null
-        currentStreamMode = StreamMode.DUAL_STREAM_FALLBACK
-
-        val dualCallback = createSessionCallback(device, uwProfile, mainProfile, isTripleAttempt = false)
-        val dualSessionConfig = SessionConfiguration(
-            SessionConfiguration.SESSION_REGULAR,
-            listOf(uwConfig, previewConfig),
-            executor,
-            dualCallback
-        )
-        runCatching { device.createCaptureSession(dualSessionConfig) }
-            .onFailure { frameSink.onCameraError("2-스트림 폴백 세션 생성 실패: ${it.message}") }
+        when (mode) {
+            StreamMode.ALL_THREE_QUAD -> {
+                // 광각 YUV + 망원 YUV 모두 동시 오픈 (3개 물리 카메라 전부 활성!)
+                wideReader?.surface?.let { s ->
+                    list += OutputConfiguration(s).apply {
+                        setPhysicalCameraId(rig.wide.physicalId)
+                    }
+                }
+                rig.tele?.let { teleProfile ->
+                    teleReader?.surface?.let { s ->
+                        list += OutputConfiguration(s).apply {
+                            setPhysicalCameraId(teleProfile.physicalId)
+                        }
+                    }
+                }
+            }
+            StreamMode.ALL_THREE_TRIPLE -> {
+                // 메인 프리뷰 외에 남은 렌즈의 YUV를 열어 3개 물리 카메라 동시 활용
+                if (activeMainRole == LensRole.WIDE && rig.tele != null) {
+                    teleReader?.surface?.let { s ->
+                        list += OutputConfiguration(s).apply {
+                            setPhysicalCameraId(rig.tele.physicalId)
+                        }
+                    }
+                } else {
+                    wideReader?.surface?.let { s ->
+                        list += OutputConfiguration(s).apply {
+                            setPhysicalCameraId(rig.wide.physicalId)
+                        }
+                    }
+                }
+            }
+            StreamMode.DUAL_STREAM_FALLBACK -> Unit
+        }
+        return list
     }
 
     private fun createSessionCallback(
         device: CameraDevice,
-        uwProfile: PhysicalLensProfile,
-        mainProfile: PhysicalLensProfile,
-        isTripleAttempt: Boolean
+        rig: LogicalCameraRig,
+        attemptedMode: StreamMode,
+        nextFallback: StreamMode?
     ) = object : CameraCaptureSession.StateCallback() {
         override fun onConfigured(session: CameraCaptureSession) {
             captureSession = session
-            frameSink.onStreamModeChanged(currentStreamMode, activeMainRole)
-            startRepeatingCapture(device, session, uwProfile, mainProfile)
+            currentStreamMode = attemptedMode
+            frameSink.onStreamModeChanged(attemptedMode, activeMainRole)
+            startRepeatingCapture(device, session, rig)
         }
 
         override fun onConfigureFailed(session: CameraCaptureSession) {
-            if (isTripleAttempt) {
-                configureSession(preferTripleStream = false)
+            if (nextFallback != null) {
+                Log.w(TAG, "${attemptedMode.label} onConfigureFailed -> ${nextFallback.label} 폴백")
+                configureSession(preferredMode = nextFallback)
             } else {
-                frameSink.onCameraError("카메라 세션 구성 실패 (activeMain=${activeMainRole.label})")
+                frameSink.onCameraError("카메라 세션 구성 실패 (${attemptedMode.label})")
             }
         }
     }
@@ -274,15 +323,13 @@ class LogicalCameraManager(
     private fun startRepeatingCapture(
         device: CameraDevice,
         session: CameraCaptureSession,
-        uwProfile: PhysicalLensProfile,
-        mainProfile: PhysicalLensProfile
+        rig: LogicalCameraRig
     ) {
         val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
-            addTarget(uwReader!!.surface)
-            addTarget(previewSurface!!)
-            if (currentStreamMode == StreamMode.TRIPLE_STREAM) {
-                auxReader?.surface?.let { addTarget(it) }
-            }
+            previewSurface?.let { addTarget(it) }
+            uwReader?.surface?.let { addTarget(it) }
+            wideReader?.surface?.let { addTarget(it) }
+            teleReader?.surface?.let { addTarget(it) }
             set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
             set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(30, 30))
         }
@@ -295,18 +342,14 @@ class LogicalCameraManager(
                     request: CaptureRequest,
                     result: TotalCaptureResult
                 ) {
-                    extractAndStoreMetadata(result, uwProfile, mainProfile)
+                    extractAndStoreMetadata(result, rig)
                 }
             },
             ctrlHandler
         )
     }
 
-    private fun extractAndStoreMetadata(
-        result: TotalCaptureResult,
-        uwProfile: PhysicalLensProfile,
-        mainProfile: PhysicalLensProfile
-    ) {
+    private fun extractAndStoreMetadata(result: TotalCaptureResult, rig: LogicalCameraRig) {
         val physicalResults = result.physicalCameraTotalResults
         val logicalTs = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: SystemClock.elapsedRealtimeNanos()
         val zoomRatio = result.get(CaptureResult.CONTROL_ZOOM_RATIO) ?: 1.0f
@@ -340,48 +383,56 @@ class LogicalCameraManager(
             )
         }
 
-        record(uwProfile)
-        record(mainProfile)
+        record(rig.ultraWide)
+        record(rig.wide)
+        rig.tele?.let { record(it) }
     }
 
-    private fun setupImageReaders(enableAux: Boolean) {
-        uwReader?.close()
-        uwReader = ImageReader.newInstance(UW_WIDTH, UW_HEIGHT, ImageFormat.YUV_420_888, 3).apply {
+    private fun setupImageReaders(mode: StreamMode, hasTele: Boolean) {
+        uwReader?.close(); uwReader = null
+        wideReader?.close(); wideReader = null
+        teleReader?.close(); teleReader = null
+
+        uwReader = makeReader(LensRole.ULTRA_WIDE, uwHandler)
+
+        when (mode) {
+            StreamMode.ALL_THREE_QUAD -> {
+                wideReader = makeReader(LensRole.WIDE, wideHandler)
+                if (hasTele) {
+                    teleReader = makeReader(LensRole.TELE, teleHandler)
+                }
+            }
+            StreamMode.ALL_THREE_TRIPLE -> {
+                if (activeMainRole == LensRole.WIDE && hasTele) {
+                    teleReader = makeReader(LensRole.TELE, teleHandler)
+                } else {
+                    wideReader = makeReader(LensRole.WIDE, wideHandler)
+                }
+            }
+            StreamMode.DUAL_STREAM_FALLBACK -> Unit
+        }
+    }
+
+    private fun makeReader(role: LensRole, handler: Handler?): ImageReader =
+        ImageReader.newInstance(YUV_WIDTH, YUV_HEIGHT, ImageFormat.YUV_420_888, 3).apply {
             setOnImageAvailableListener({ reader ->
                 val image = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
                 val nowNs = SystemClock.elapsedRealtimeNanos()
                 try {
-                    val meta = metadataBuffer.findMatch(LensRole.ULTRA_WIDE, image.timestamp)
-                    frameSink.onFrameReady(LensRole.ULTRA_WIDE, image, meta, nowNs)
+                    val meta = metadataBuffer.findMatch(role, image.timestamp)
+                    frameSink.onFrameReady(role, image, meta, nowNs)
                 } finally {
                     image.close()
                 }
-            }, uwHandler)
+            }, handler)
         }
-
-        auxReader?.close()
-        auxReader = if (enableAux) {
-            ImageReader.newInstance(AUX_WIDTH, AUX_HEIGHT, ImageFormat.YUV_420_888, 2).apply {
-                setOnImageAvailableListener({ reader ->
-                    val image = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
-                    val nowNs = SystemClock.elapsedRealtimeNanos()
-                    try {
-                        val role = activeMainRole
-                        val meta = metadataBuffer.findMatch(role, image.timestamp)
-                        frameSink.onFrameReady(role, image, meta, nowNs)
-                    } finally {
-                        image.close()
-                    }
-                }, auxHandler)
-            }
-        } else null
-    }
 
     private fun startThreads() {
         if (ctrlThread != null) return
         ctrlThread = HandlerThread("CameraCtrl").apply { start(); ctrlHandler = Handler(looper) }
         uwThread = HandlerThread("UW-Frames").apply { start(); uwHandler = Handler(looper) }
-        auxThread = HandlerThread("Aux-Frames").apply { start(); auxHandler = Handler(looper) }
+        wideThread = HandlerThread("Wide-Frames").apply { start(); wideHandler = Handler(looper) }
+        teleThread = HandlerThread("Tele-Frames").apply { start(); teleHandler = Handler(looper) }
     }
 
     private fun closeSessionOnly() {
@@ -393,11 +444,12 @@ class LogicalCameraManager(
     fun stop() {
         closeSessionOnly()
         uwReader?.close(); uwReader = null
-        auxReader?.close(); auxReader = null
+        wideReader?.close(); wideReader = null
+        teleReader?.close(); teleReader = null
         cameraDevice?.close(); cameraDevice = null
         metadataBuffer.clear()
-        listOf(ctrlThread, uwThread, auxThread).forEach { it?.quitSafely() }
-        ctrlThread = null; uwThread = null; auxThread = null
-        ctrlHandler = null; uwHandler = null; auxHandler = null
+        listOf(ctrlThread, uwThread, wideThread, teleThread).forEach { it?.quitSafely() }
+        ctrlThread = null; uwThread = null; wideThread = null; teleThread = null
+        ctrlHandler = null; uwHandler = null; wideHandler = null; teleHandler = null
     }
 }
