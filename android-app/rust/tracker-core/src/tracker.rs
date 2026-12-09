@@ -418,7 +418,7 @@ impl MultiCamTrackerEngine {
         let v_x = vx_norm * hfov_rad * dist_m;
         let v_y = vy_norm * vfov_rad * dist_m;
         let speed = (v_x * v_x + v_y * v_y + radial_mps * radial_mps).sqrt();
-        self.last_speed_mps = (self.last_speed_mps * 0.75 + speed.clamp(0.0, 60.0) * 0.25);
+        self.last_speed_mps = self.last_speed_mps * 0.75 + speed.clamp(0.0, 60.0) * 0.25;
     }
 
     /// 거리 및 바운딩 박스 크기 기반 광각 <-> 망원 자동 추천 (히스테리시스 포함)

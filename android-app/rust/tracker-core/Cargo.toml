@@ -6,6 +6,3 @@ version.workspace = true
 [dependencies]
 nalgebra.workspace = true
 rayon.workspace = true
-parking_lot.workspace = true
-thiserror.workspace = true
-log.workspace = true

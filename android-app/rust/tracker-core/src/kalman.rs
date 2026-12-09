@@ -1,20 +1,25 @@
-use nalgebra::{Matrix4, Matrix4x8, Matrix8, Matrix8x4, Vector4, Vector8};
+use nalgebra::{Matrix4, SMatrix, SVector, Vector4};
 
 use crate::types::BBox;
+
+type Mat8 = SMatrix<f32, 8, 8>;
+type Mat4x8 = SMatrix<f32, 4, 8>;
+type Mat8x4 = SMatrix<f32, 8, 4>;
+type Vec8 = SVector<f32, 8>;
 
 /// 8-상태 바운딩 박스 칼만 필터: [cx, cy, w, h, vx, vy, vw, vh]
 #[derive(Debug, Clone)]
 pub struct BBoxKalmanFilter {
-    x: Vector8<f32>,
-    p: Matrix8<f32>,
-    h: Matrix4x8<f32>,
+    x: Vec8,
+    p: Mat8,
+    h: Mat4x8,
     r: Matrix4<f32>,
     initialized: bool,
 }
 
 impl Default for BBoxKalmanFilter {
     fn default() -> Self {
-        let mut h = Matrix4x8::zeros();
+        let mut h = Mat4x8::zeros();
         h[(0, 0)] = 1.0;
         h[(1, 1)] = 1.0;
         h[(2, 2)] = 1.0;
@@ -22,8 +27,8 @@ impl Default for BBoxKalmanFilter {
 
         let r = Matrix4::from_diagonal(&Vector4::new(0.0004, 0.0004, 0.001, 0.001));
         Self {
-            x: Vector8::zeros(),
-            p: Matrix8::identity() * 0.05,
+            x: Vec8::zeros(),
+            p: Mat8::identity() * 0.05,
             h,
             r,
             initialized: false,
@@ -33,8 +38,8 @@ impl Default for BBoxKalmanFilter {
 
 impl BBoxKalmanFilter {
     pub fn reset(&mut self, bbox: BBox) {
-        self.x = Vector8::new(bbox.cx, bbox.cy, bbox.w, bbox.h, 0.0, 0.0, 0.0, 0.0);
-        self.p = Matrix8::identity() * 0.02;
+        self.x = Vec8::from_row_slice(&[bbox.cx, bbox.cy, bbox.w, bbox.h, 0.0, 0.0, 0.0, 0.0]);
+        self.p = Mat8::identity() * 0.02;
         self.initialized = true;
     }
 
@@ -51,7 +56,7 @@ impl BBoxKalmanFilter {
             return BBox::default();
         }
         let dt = dt_sec.clamp(0.005, 0.25);
-        let mut f = Matrix8::identity();
+        let mut f = Mat8::identity();
         f[(0, 4)] = dt;
         f[(1, 5)] = dt;
         f[(2, 6)] = dt;
@@ -59,9 +64,9 @@ impl BBoxKalmanFilter {
 
         let q_pos = 0.0008 * dt;
         let q_vel = 0.015 * dt;
-        let q = Matrix8::from_diagonal(&Vector8::new(
+        let q = Mat8::from_diagonal(&Vec8::from_row_slice(&[
             q_pos, q_pos, q_pos, q_pos, q_vel, q_vel, q_vel, q_vel,
-        ));
+        ]));
 
         self.x = f * self.x;
         self.p = f * self.p * f.transpose() + q;
@@ -80,9 +85,9 @@ impl BBoxKalmanFilter {
         let y = z - self.h * self.x;
         let s = self.h * self.p * self.h.transpose() + r_eff;
         if let Some(s_inv) = s.try_inverse() {
-            let k: Matrix8x4<f32> = self.p * self.h.transpose() * s_inv;
+            let k: Mat8x4 = self.p * self.h.transpose() * s_inv;
             self.x += k * y;
-            let i8 = Matrix8::identity();
+            let i8 = Mat8::identity();
             self.p = (i8 - k * self.h) * self.p;
         }
         self.current_bbox()
