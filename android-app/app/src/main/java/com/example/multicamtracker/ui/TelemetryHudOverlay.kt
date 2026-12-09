@@ -12,6 +12,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
@@ -21,6 +22,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.multicamtracker.camera.LensRole
+import com.example.multicamtracker.jni.CocoLabels
 import com.example.multicamtracker.jni.TelemetrySnapshot
 import com.example.multicamtracker.jni.TrackStatus
 import java.util.Locale
@@ -44,7 +46,7 @@ fun TelemetryHudOverlay(
     modifier: Modifier = Modifier
 ) {
     Box(modifier = modifier.fillMaxSize()) {
-        // 1) 바운딩 박스 + 궤적(Trail) + 중앙 십자선 Canvas
+        // 1) 후보 YOLO 박스 + 타겟 바운딩 박스 + 이동 궤적(Trail) Canvas
         Canvas(modifier = Modifier.fillMaxSize()) {
             val w = size.width
             val h = size.height
@@ -56,8 +58,21 @@ fun TelemetryHudOverlay(
             drawLine(crossColor, Offset(cx - 18f, cy), Offset(cx + 18f, cy), strokeWidth = 1.5f)
             drawLine(crossColor, Offset(cx, cy - 18f), Offset(cx, cy + 18f), strokeWidth = 1.5f)
 
+            // YOLOv8 실시간 탐지 후보 박스 (터치 전에도 탐색 대상 확인 가능)
+            val candAlpha = if (telemetry.hasTarget) 0.25f else 0.55f
+            telemetry.candidates.forEach { cand ->
+                val b = cand.bbox
+                val left = (b.cx - b.w * 0.5f) * w
+                val top = (b.cy - b.h * 0.5f) * h
+                drawRect(
+                    color = AccentCyan.copy(alpha = candAlpha),
+                    topLeft = Offset(left, top),
+                    size = Size(b.w * w, b.h * h),
+                    style = Stroke(width = 2f)
+                )
+            }
+
             if (telemetry.hasTarget) {
-                // 이동 궤적(Trail)
                 if (telemetry.trail.size >= 2) {
                     val path = Path().apply {
                         val first = telemetry.trail.first()
@@ -68,22 +83,27 @@ fun TelemetryHudOverlay(
                     }
                     drawPath(
                         path = path,
-                        color = AccentCyan.copy(alpha = 0.75f),
-                        style = Stroke(width = 3f, cap = StrokeCap.Round)
+                        color = AccentCyan.copy(alpha = 0.8f),
+                        style = Stroke(width = 3.5f, cap = StrokeCap.Round)
                     )
                 }
 
-                // 타겟 바운딩 박스 (코너 브래킷)
                 val b = telemetry.mainBox
                 val left = (b.cx - b.w * 0.5f) * w
                 val top = (b.cy - b.h * 0.5f) * h
                 val right = (b.cx + b.w * 0.5f) * w
                 val bottom = (b.cy + b.h * 0.5f) * h
-                val corner = minOf(right - left, bottom - top) * 0.22f
-                val boxColor = if (telemetry.confidence >= 0.5f) StatusGreen else StatusAmber
+                val corner = minOf(right - left, bottom - top) * 0.24f
+                val boxColor = if (telemetry.confidence >= 0.45f) StatusGreen else StatusAmber
 
-                // 4개 모서리 브래킷
-                val sw = 4f
+                // 얇은 전체 윤곽 + 굵은 모서리 브래킷
+                drawRect(
+                    color = boxColor.copy(alpha = 0.28f),
+                    topLeft = Offset(left, top),
+                    size = Size(right - left, bottom - top),
+                    style = Stroke(width = 1.5f)
+                )
+                val sw = 5f
                 drawLine(boxColor, Offset(left, top), Offset(left + corner, top), sw)
                 drawLine(boxColor, Offset(left, top), Offset(left, top + corner), sw)
                 drawLine(boxColor, Offset(right, top), Offset(right - corner, top), sw)
@@ -95,7 +115,7 @@ fun TelemetryHudOverlay(
             }
         }
 
-        // 2) 상단 바: 렌즈별 상태 배지 + 스트림 모드 + 발열 상태
+        // 2) 상단 바: 렌즈별 상태 배지 + YOLOv8 + 스트림 모드
         Column(
             modifier = Modifier
                 .align(Alignment.TopStart)
@@ -118,13 +138,22 @@ fun TelemetryHudOverlay(
                     LensBadge("WIDE", telemetry.wideStatus, isMain = telemetry.activeMainLens == LensRole.WIDE)
                     LensBadge("TELE", telemetry.teleStatus, isMain = telemetry.activeMainLens == LensRole.TELE)
                 }
-                Text(
-                    text = if (telemetry.streamMode == 3) "3-STRM" else "2-STRM",
-                    color = if (telemetry.streamMode == 3) AccentCyan else StatusAmber,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    fontFamily = FontFamily.Monospace
-                )
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = "YOLO:${telemetry.candidates.size}",
+                        color = StatusGreen,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace
+                    )
+                    Text(
+                        text = if (telemetry.streamMode == 3) "3S" else "2S",
+                        color = if (telemetry.streamMode == 3) AccentCyan else StatusAmber,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace
+                    )
+                }
             }
 
             errorMessage?.let { msg ->
@@ -149,7 +178,6 @@ fun TelemetryHudOverlay(
                 .padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            // 타겟 텔레메트리 카드
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -159,7 +187,9 @@ fun TelemetryHudOverlay(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 MetricCell(
-                    label = "거리 (${telemetry.depthSource.label})",
+                    label = if (telemetry.hasTarget) {
+                        "${CocoLabels.nameFor(telemetry.targetClassId)} (${telemetry.depthSource.label})"
+                    } else "거리",
                     value = if (telemetry.hasTarget) String.format(Locale.US, "%.1f m", telemetry.distanceM) else "--"
                 )
                 MetricCell(
@@ -178,7 +208,6 @@ fun TelemetryHudOverlay(
                 )
             }
 
-            // 시스템 성능 지표 바
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -191,7 +220,7 @@ fun TelemetryHudOverlay(
                 Text(
                     text = String.format(
                         Locale.US,
-                        "FPS UW:%.0f W:%.0f T:%.0f | Rust:%.1fms JNI:%.1fms Drop:%d",
+                        "FPS UW:%.0f W:%.0f T:%.0f | AI:%.1fms JNI:%.1fms Drop:%d",
                         telemetry.uwFps,
                         telemetry.wideFps,
                         telemetry.teleFps,
@@ -212,7 +241,6 @@ fun TelemetryHudOverlay(
                 )
             }
 
-            // 하단 제어 버튼 (AUTO / WIDE / TELE / 타겟 해제)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -236,7 +264,7 @@ fun TelemetryHudOverlay(
                     ControlChip("타겟 해제", selected = false, accent = StatusRed, onClick = onClearTarget)
                 } else {
                     Text(
-                        text = "화면을 터치해 타겟 지정",
+                        text = if (telemetry.candidates.isNotEmpty()) "박스를 터치해 잠금" else "화면을 터치해 타겟 지정",
                         color = Color(0xCCFFFFFF),
                         fontSize = 12.sp,
                         modifier = Modifier
@@ -262,15 +290,15 @@ private fun LensBadge(name: String, status: TrackStatus, isMain: Boolean) {
         modifier = Modifier
             .background(if (isMain) Color(0x3338BDF8) else Color(0x22FFFFFF), RoundedCornerShape(6.dp))
             .border(1.dp, if (isMain) AccentCyan else Color.Transparent, RoundedCornerShape(6.dp))
-            .padding(horizontal = 7.dp, vertical = 4.dp),
+            .padding(horizontal = 6.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.dp)
     ) {
-        Text(text = name, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+        Text(text = name, color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold)
         Text(
             text = status.label,
             color = dotColor,
-            fontSize = 10.sp,
+            fontSize = 9.sp,
             fontWeight = FontWeight.SemiBold,
             fontFamily = FontFamily.Monospace
         )

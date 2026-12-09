@@ -17,7 +17,7 @@ class NativeTrackerBridge : AutoCloseable {
     }
 
     private var handlePtr: Long = nativeCreate()
-    private val telemetryBuf: ByteBuffer = ByteBuffer.allocateDirect(512).order(ByteOrder.LITTLE_ENDIAN)
+    private val telemetryBuf: ByteBuffer = ByteBuffer.allocateDirect(1024).order(ByteOrder.LITTLE_ENDIAN)
 
     fun configureLens(profile: PhysicalLensProfile) {
         if (handlePtr == 0L) return
@@ -33,7 +33,8 @@ class NativeTrackerBridge : AutoCloseable {
             profile.poseRotation,
             profile.poseTranslation,
             profile.activeArrayWidth,
-            profile.activeArrayHeight
+            profile.activeArrayHeight,
+            profile.sensorOrientation
         )
     }
 
@@ -79,6 +80,62 @@ class NativeTrackerBridge : AutoCloseable {
         )
     }
 
+    fun prepareYoloTensor(
+        role: LensRole,
+        image: Image,
+        inputSize: Int,
+        outTensorBuffer: ByteBuffer,
+        outMeta: FloatArray
+    ) {
+        if (handlePtr == 0L) return
+        val yP = image.planes[0]
+        val uP = image.planes[1]
+        val vP = image.planes[2]
+        nativePrepareYoloTensor(
+            handlePtr,
+            role.id,
+            yP.buffer,
+            uP.buffer,
+            vP.buffer,
+            image.width,
+            image.height,
+            yP.rowStride,
+            uP.rowStride,
+            uP.pixelStride,
+            inputSize,
+            outTensorBuffer,
+            outMeta
+        )
+    }
+
+    fun ingestYoloOutput(
+        role: LensRole,
+        rawOutput: FloatArray,
+        inputSize: Int,
+        scale: Float,
+        padX: Float,
+        padY: Float,
+        uprightW: Float,
+        uprightH: Float,
+        inferMs: Float,
+        timestampNs: Long
+    ) {
+        if (handlePtr == 0L) return
+        nativeIngestYoloOutput(
+            handlePtr,
+            role.id,
+            rawOutput,
+            inputSize,
+            scale,
+            padX,
+            padY,
+            uprightW,
+            uprightH,
+            inferMs,
+            timestampNs
+        )
+    }
+
     fun pollTelemetry(): TelemetrySnapshot {
         if (handlePtr == 0L) return TelemetrySnapshot()
         val written = nativePollTelemetry(handlePtr, telemetryBuf)
@@ -107,7 +164,8 @@ class NativeTrackerBridge : AutoCloseable {
         poseRot: FloatArray,
         poseTrans: FloatArray,
         activeW: Int,
-        activeH: Int
+        activeH: Int,
+        sensorOrientation: Int
     )
     private external fun nativeSetStreamMode(handlePtr: Long, streamMode: Int, activeMainRole: Int)
     private external fun nativeSetThermalStatus(handlePtr: Long, thermalStatus: Int)
@@ -126,6 +184,34 @@ class NativeTrackerBridge : AutoCloseable {
         focalMm: Float,
         zoomRatio: Float,
         jniLatencyMs: Float
+    )
+    private external fun nativePrepareYoloTensor(
+        handlePtr: Long,
+        roleId: Int,
+        yBuf: ByteBuffer,
+        uBuf: ByteBuffer,
+        vBuf: ByteBuffer,
+        width: Int,
+        height: Int,
+        yRowStride: Int,
+        uvRowStride: Int,
+        uvPixelStride: Int,
+        inputSize: Int,
+        outTensorBuf: ByteBuffer,
+        outMetaArr: FloatArray
+    )
+    private external fun nativeIngestYoloOutput(
+        handlePtr: Long,
+        roleId: Int,
+        rawOutput: FloatArray,
+        inputSize: Int,
+        scale: Float,
+        padX: Float,
+        padY: Float,
+        uprightW: Float,
+        uprightH: Float,
+        inferMs: Float,
+        timestampNs: Long
     )
     private external fun nativePollTelemetry(handlePtr: Long, outBuffer: ByteBuffer): Int
 }

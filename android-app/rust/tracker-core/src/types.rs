@@ -41,9 +41,9 @@ pub enum DepthSource {
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BBox {
-    /// 정규화 중심 X (0.0..1.0)
+    /// 정규화 중심 X (0.0..1.0, 세로 화면 기준)
     pub cx: f32,
-    /// 정규화 중심 Y (0.0..1.0)
+    /// 정규화 중심 Y (0.0..1.0, 세로 화면 기준)
     pub cy: f32,
     /// 정규화 너비 (0.0..1.0)
     pub w: f32,
@@ -53,8 +53,8 @@ pub struct BBox {
 
 impl BBox {
     pub fn clamped(self) -> Self {
-        let w = self.w.clamp(0.02, 0.95);
-        let h = self.h.clamp(0.02, 0.95);
+        let w = self.w.clamp(0.02, 0.98);
+        let h = self.h.clamp(0.02, 0.98);
         Self {
             cx: self.cx.clamp(w * 0.5, 1.0 - w * 0.5),
             cy: self.cy.clamp(h * 0.5, 1.0 - h * 0.5),
@@ -76,6 +76,17 @@ impl BBox {
             inter / union
         }
     }
+
+    pub fn contains_point(&self, x: f32, y: f32) -> bool {
+        (x - self.cx).abs() <= self.w * 0.55 && (y - self.cy).abs() <= self.h * 0.55
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Detection {
+    pub bbox: BBox,
+    pub class_id: i16,
+    pub confidence: f32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -94,6 +105,7 @@ pub struct LensCalibration {
     pub pose_translation: [f32; 3],
     pub active_w: u32,
     pub active_h: u32,
+    pub sensor_orientation: u16,
 }
 
 impl Default for LensCalibration {
@@ -110,6 +122,7 @@ impl Default for LensCalibration {
             pose_translation: [0.0, 0.0, 0.0],
             active_w: 4000,
             active_h: 3000,
+            sensor_orientation: 90,
         }
     }
 }
@@ -134,6 +147,7 @@ pub struct TrailPoint {
 }
 
 pub const MAX_TRAIL_POINTS: usize = 24;
+pub const MAX_CANDIDATE_DETECTIONS: usize = 8;
 
 #[derive(Debug, Clone)]
 pub struct TelemetrySnapshot {
@@ -142,6 +156,7 @@ pub struct TelemetrySnapshot {
     pub recommended_main_lens: LensRole,
     pub stream_mode: u8,
     pub has_target: bool,
+    pub target_class_id: i16,
     pub target_box_main: BBox,
     pub target_box_uw: BBox,
     pub distance_m: f32,
@@ -156,6 +171,7 @@ pub struct TelemetrySnapshot {
     pub dropped_frames: u32,
     pub thermal_status: u8,
     pub trail: Vec<TrailPoint>,
+    pub candidates: Vec<Detection>,
 }
 
 impl Default for TelemetrySnapshot {
@@ -166,6 +182,7 @@ impl Default for TelemetrySnapshot {
             recommended_main_lens: LensRole::Wide,
             stream_mode: 3,
             has_target: false,
+            target_class_id: -1,
             target_box_main: BBox::default(),
             target_box_uw: BBox::default(),
             distance_m: 0.0,
@@ -180,6 +197,7 @@ impl Default for TelemetrySnapshot {
             dropped_frames: 0,
             thermal_status: 0,
             trail: Vec::with_capacity(MAX_TRAIL_POINTS),
+            candidates: Vec::with_capacity(MAX_CANDIDATE_DETECTIONS),
         }
     }
 }

@@ -2,8 +2,8 @@ import { useCallback, useEffect, useState } from "react";
 
 const GITHUB_OWNER = "logs-pixel";
 const GITHUB_REPO = "multicam-tracker";
-const DEFAULT_TAG = "v0.1.0";
-const DEFAULT_APK_NAME = "multicam-tracker-v0.1.0-arm64.apk";
+const DEFAULT_TAG = "v0.2.0";
+const DEFAULT_APK_NAME = "multicam-tracker-v0.2.0-arm64.apk";
 const REPO_URL = `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}`;
 const RELEASES_URL = `${REPO_URL}/releases`;
 const ACTIONS_URL = `${REPO_URL}/actions`;
@@ -32,10 +32,10 @@ const DEPTH_STACK = [
 ];
 
 const INCLUDED_MODULES = [
+  { title: "YOLOv8n ONNX + NNAPI NPU 가속", desc: "320×320 YOLOv8n 모델 내장, NNAPI/XNNPACK 비동기 추론과 실시간 후보 박스 자동 스냅" },
+  { title: "센서 회전 보정 + Rust 병렬 엔진", desc: "후면 카메라 90° 센서 회전 보정, Rayon YUV→RGB 텐서 변환, 8-상태 칼만·클래스별 거리 추정" },
   { title: "Camera2 3중 물리 렌즈 매니저", desc: "35mm 환산 초점거리로 초광각·광각·망원 자동 식별, 3-스트림 불가 시 2-스트림 안전 폴백" },
-  { title: "Rust JNI 네이티브 코어", desc: "DirectByteBuffer Y 평면 고속 수신, 8-상태 칼만 필터, 병렬 NCC ROI 추적, Zero-GC 스냅샷" },
-  { title: "실시간 텔레메트리 HUD", desc: "30Hz 바운딩 박스·이동 궤적·거리/속도/편차 각도·렌즈별 FPS·발열 상태 오버레이" },
-  { title: "수동·자동 렌즈 제어", desc: "화면 터치로 임의 물체 Lock-on, AUTO/WIDE/TELE 즉시 전환 및 히스테리시스 떨림 방지" },
+  { title: "실시간 텔레메트리 HUD", desc: "30Hz 바운딩 박스·이동 궤적·클래스명·거리/속도/편차 각도·AI 추론 지연·발열 상태 표시" },
 ];
 
 function formatBytes(bytes: number | null): string {

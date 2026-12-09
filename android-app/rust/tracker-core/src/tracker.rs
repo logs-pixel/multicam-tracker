@@ -7,19 +7,19 @@ use crate::calibration::MultiCamCalibration;
 use crate::depth::HybridDepthEstimator;
 use crate::kalman::BBoxKalmanFilter;
 use crate::types::{
-    BBox, DepthSource, FrameMeta, LensCalibration, LensRole, TelemetrySnapshot, TrackStatus,
-    TrailPoint, MAX_TRAIL_POINTS,
+    BBox, DepthSource, Detection, FrameMeta, LensCalibration, LensRole, TelemetrySnapshot,
+    TrackStatus, TrailPoint, MAX_CANDIDATE_DETECTIONS, MAX_TRAIL_POINTS,
 };
-use crate::yuv::{ncc_score, LumaFrame};
+use crate::yuv::{ncc_score, LetterboxInfo, LumaFrame};
+use crate::yolo::decode_yolov8_output;
 
 const PATCH_SIZE: usize = 16;
 
-/// 추후 ONNX Runtime(YOLOv8n/v11n) 또는 tract 모델로 교체 가능한 탐지기 트레이트
 pub trait ObjectDetector: Send + Sync {
     fn refine_roi(&self, frame: &LumaFrame, prior: BBox, template: &[f32]) -> Option<(BBox, f32)>;
 }
 
-/// 기본 내장 초경량 병렬 NCC 템플릿 매처 (별도 모델 파일 없이 즉시 동작)
+/// YOLO 미탐지 프레임 보완용 고속 NCC 템플릿 추적기
 #[derive(Debug, Default)]
 pub struct NccTemplateTracker;
 
@@ -28,9 +28,8 @@ impl ObjectDetector for NccTemplateTracker {
         if template.len() != PATCH_SIZE * PATCH_SIZE {
             return None;
         }
-        // 예측 위치 주변 7x7 격자 탐색 (rayon 병렬 평가)
-        let step_x = (prior.w * 0.22).clamp(0.015, 0.06);
-        let step_y = (prior.h * 0.22).clamp(0.015, 0.06);
+        let step_x = (prior.w * 0.18).clamp(0.012, 0.05);
+        let step_y = (prior.h * 0.18).clamp(0.012, 0.05);
         let offsets: Vec<(i32, i32)> = (-3..=3)
             .flat_map(|dy| (-3..=3).map(move |dx| (dx, dy)))
             .collect();
@@ -52,9 +51,8 @@ impl ObjectDetector for NccTemplateTracker {
             .reduce_with(|a, b| if a.1 >= b.1 { a } else { b });
 
         best.and_then(|(b, score)| {
-            // NCC 0.35 이상을 유효 매칭으로 간주, 0..1 신뢰도로 정규화
-            if score >= 0.35 {
-                let conf = ((score - 0.25) / 0.70).clamp(0.1, 0.99);
+            if score >= 0.42 {
+                let conf = ((score - 0.30) / 0.65).clamp(0.15, 0.95);
                 Some((b, conf))
             } else {
                 None
@@ -65,7 +63,7 @@ impl ObjectDetector for NccTemplateTracker {
 
 pub struct MultiCamTrackerEngine {
     calibration: MultiCamCalibration,
-    detector: Box<dyn ObjectDetector>,
+    ncc_backup: Box<dyn ObjectDetector>,
     uw_kf: BBoxKalmanFilter,
     aux_kf: BBoxKalmanFilter,
     depth_estimator: HybridDepthEstimator,
@@ -76,18 +74,23 @@ pub struct MultiCamTrackerEngine {
     last_aux_frame: Option<LumaFrame>,
     last_main_meta: Option<FrameMeta>,
 
+    /// 최신 YOLOv8 탐지 후보 (메인 화면 기준)
+    latest_candidates: Vec<Detection>,
+    latest_uw_detections: Vec<Detection>,
+    last_yolo_ts_ns: i64,
+
     active_main_lens: LensRole,
     recommended_main_lens: LensRole,
     stream_mode: u8,
     thermal_status: u8,
 
     has_target: bool,
+    target_class_id: i16,
     uw_lost_frames: u32,
     aux_lost_frames: u32,
     last_uw_ts_ns: i64,
     last_aux_ts_ns: i64,
 
-    // 텔레메트리 지표
     lens_status: [TrackStatus; 3],
     lens_fps: [f32; 3],
     last_frame_ts: [i64; 3],
@@ -112,7 +115,7 @@ impl MultiCamTrackerEngine {
     pub fn new() -> Self {
         Self {
             calibration: MultiCamCalibration::default(),
-            detector: Box::new(NccTemplateTracker),
+            ncc_backup: Box::new(NccTemplateTracker),
             uw_kf: BBoxKalmanFilter::default(),
             aux_kf: BBoxKalmanFilter::default(),
             depth_estimator: HybridDepthEstimator::new(1.65),
@@ -121,11 +124,15 @@ impl MultiCamTrackerEngine {
             last_uw_frame: None,
             last_aux_frame: None,
             last_main_meta: None,
+            latest_candidates: Vec::with_capacity(MAX_CANDIDATE_DETECTIONS),
+            latest_uw_detections: Vec::new(),
+            last_yolo_ts_ns: 0,
             active_main_lens: LensRole::Wide,
             recommended_main_lens: LensRole::Wide,
             stream_mode: 3,
             thermal_status: 0,
             has_target: false,
+            target_class_id: -1,
             uw_lost_frames: 0,
             aux_lost_frames: 0,
             last_uw_ts_ns: 0,
@@ -149,6 +156,10 @@ impl MultiCamTrackerEngine {
         self.calibration.set_lens(cal);
     }
 
+    pub fn lens_orientation(&self, role: LensRole) -> u16 {
+        self.calibration.lens(role).sensor_orientation
+    }
+
     pub fn set_stream_mode(&mut self, mode: u8, active_main: LensRole) {
         self.stream_mode = mode;
         if self.active_main_lens != active_main {
@@ -162,17 +173,51 @@ impl MultiCamTrackerEngine {
         self.thermal_status = status;
     }
 
-    /// 사용자가 메인 프리뷰(active_main_lens)를 터치해 타겟 지정
+    /// 사용자가 메인 프리뷰를 터치 -> 가장 가까운 YOLO 탐지 박스에 자동 스냅(Lock-on)
     pub fn set_target_tap(&mut self, norm_x: f32, norm_y: f32) {
-        let main_box = BBox {
-            cx: norm_x.clamp(0.08, 0.92),
-            cy: norm_y.clamp(0.08, 0.92),
-            w: 0.18,
-            h: 0.22,
-        }
-        .clamped();
+        let tx = norm_x.clamp(0.05, 0.95);
+        let ty = norm_y.clamp(0.05, 0.95);
 
-        let init_depth = if self.last_distance_m > 0.5 { self.last_distance_m } else { 4.0 };
+        // 1) 터치 좌표를 포함하는 YOLO 후보 중 중심 거리가 가장 가까운 박스 선택
+        let matched_det = self
+            .latest_candidates
+            .iter()
+            .filter(|d| d.bbox.contains_point(tx, ty))
+            .min_by(|a, b| {
+                let da = (a.bbox.cx - tx).hypot(a.bbox.cy - ty);
+                let db = (b.bbox.cx - tx).hypot(b.bbox.cy - ty);
+                da.total_cmp(&db)
+            })
+            .copied()
+            .or_else(|| {
+                // 2) 근접(0.14 이내) YOLO 후보가 있으면 스냅
+                self.latest_candidates
+                    .iter()
+                    .min_by(|a, b| {
+                        let da = (a.bbox.cx - tx).hypot(a.bbox.cy - ty);
+                        let db = (b.bbox.cx - tx).hypot(b.bbox.cy - ty);
+                        da.total_cmp(&db)
+                    })
+                    .filter(|d| (d.bbox.cx - tx).hypot(d.bbox.cy - ty) < 0.14)
+                    .copied()
+            });
+
+        let (main_box, cls_id, init_conf) = if let Some(det) = matched_det {
+            (det.bbox, det.class_id, det.confidence)
+        } else {
+            (
+                BBox { cx: tx, cy: ty, w: 0.18, h: 0.22 }.clamped(),
+                -1,
+                0.75,
+            )
+        };
+
+        self.target_class_id = cls_id;
+        self.depth_estimator.reset();
+        self.depth_estimator.set_class_id(cls_id);
+        self.last_confidence = init_conf;
+
+        let init_depth = if self.last_distance_m > 0.5 { self.last_distance_m } else { 3.5 };
         let uw_box = self
             .calibration
             .project_bbox(self.active_main_lens, LensRole::UltraWide, main_box, init_depth)
@@ -180,14 +225,12 @@ impl MultiCamTrackerEngine {
 
         self.uw_kf.reset(uw_box);
         self.aux_kf.reset(main_box);
-        self.depth_estimator.reset();
         self.has_target = true;
         self.uw_lost_frames = 0;
         self.aux_lost_frames = 0;
         self.trail.clear();
         self.trail.push_back(TrailPoint { x: main_box.cx, y: main_box.cy });
 
-        // 최신 프레임이 있다면 즉시 템플릿 추출
         if let Some(ref f) = self.last_uw_frame {
             self.uw_template = Some(f.extract_patch(uw_box.cx, uw_box.cy, uw_box.w, uw_box.h, PATCH_SIZE));
         } else {
@@ -202,6 +245,7 @@ impl MultiCamTrackerEngine {
 
     pub fn clear_target(&mut self) {
         self.has_target = false;
+        self.target_class_id = -1;
         self.uw_kf.clear();
         self.aux_kf.clear();
         self.uw_template = None;
@@ -215,13 +259,159 @@ impl MultiCamTrackerEngine {
         self.last_depth_source = DepthSource::None;
     }
 
-    /// JNI로부터 프레임 수신 및 추적/핸드오버/거리 추정 갱신
+    /// ONNX Runtime에서 추론된 YOLOv8 원시 출력 텐서를 받아 디코딩·NMS·타겟 매칭(ByteTrack 스타일) 수행
+    pub fn ingest_yolo_output(
+        &mut self,
+        role: LensRole,
+        raw_output: &[f32],
+        letterbox: LetterboxInfo,
+        infer_ms: f32,
+        timestamp_ns: i64,
+    ) {
+        self.last_infer_ms = if self.last_infer_ms <= 0.1 {
+            infer_ms
+        } else {
+            self.last_infer_ms * 0.7 + infer_ms * 0.3
+        };
+
+        let dets = decode_yolov8_output(raw_output, letterbox, 0.28, 0.45, MAX_CANDIDATE_DETECTIONS);
+        let dt = if self.last_yolo_ts_ns > 0 && timestamp_ns > self.last_yolo_ts_ns {
+            ((timestamp_ns - self.last_yolo_ts_ns) as f32 / 1e9).clamp(0.015, 0.3)
+        } else {
+            0.05
+        };
+        self.last_yolo_ts_ns = timestamp_ns;
+
+        if role == LensRole::UltraWide {
+            self.latest_uw_detections = dets.clone();
+            // 2-스트림 모드이거나 Aux 후보가 없을 때 UW 탐지를 메인 화면 좌표로 투영해 후보로 제공
+            if self.stream_mode == 2 {
+                let depth_hint = if self.last_distance_m > 0.5 { self.last_distance_m } else { 3.5 };
+                self.latest_candidates = dets
+                    .iter()
+                    .filter_map(|d| {
+                        self.calibration
+                            .project_bbox(LensRole::UltraWide, self.active_main_lens, d.bbox, depth_hint)
+                            .map(|proj| Detection {
+                                bbox: proj,
+                                class_id: d.class_id,
+                                confidence: d.confidence,
+                            })
+                    })
+                    .take(MAX_CANDIDATE_DETECTIONS)
+                    .collect();
+            }
+
+            if self.has_target {
+                let pred = self.uw_kf.predict(dt);
+                if let Some(best) = self.match_target_detection(&dets, pred) {
+                    let updated = self.uw_kf.update(best.bbox, best.confidence);
+                    self.uw_lost_frames = 0;
+                    self.last_confidence = best.confidence;
+                    if self.target_class_id < 0 {
+                        self.target_class_id = best.class_id;
+                        self.depth_estimator.set_class_id(best.class_id);
+                    }
+                    self.lens_status[LensRole::UltraWide.index()] = TrackStatus::Locked;
+
+                    if let Some(ref f) = self.last_uw_frame {
+                        self.uw_template = Some(f.extract_patch(
+                            updated.cx, updated.cy, updated.w, updated.h, PATCH_SIZE,
+                        ));
+                    }
+
+                    // 2-스트림 폴백이거나 보조 캠이 놓친 경우 UW YOLO 결과로 즉시 메인 화면 복구
+                    if self.stream_mode == 2 || self.aux_lost_frames > 3 {
+                        let depth_hint = if self.last_distance_m > 0.5 { self.last_distance_m } else { 3.5 };
+                        if let Some(proj) = self.calibration.project_bbox(
+                            LensRole::UltraWide,
+                            self.active_main_lens,
+                            updated,
+                            depth_hint,
+                        ) {
+                            self.aux_kf.update(proj, best.confidence * 0.85);
+                            self.push_trail(proj);
+                        }
+                    }
+                }
+            }
+        } else {
+            // 광각 / 망원 메인 보조 캠 YOLO 결과
+            self.latest_candidates = dets.clone();
+            let active_idx = self.active_main_lens.index();
+
+            if self.has_target {
+                let pred = self.aux_kf.predict(dt);
+                if let Some(best) = self.match_target_detection(&dets, pred) {
+                    let updated = self.aux_kf.update(best.bbox, best.confidence);
+                    self.aux_lost_frames = 0;
+                    self.last_confidence = best.confidence;
+                    if self.target_class_id < 0 {
+                        self.target_class_id = best.class_id;
+                        self.depth_estimator.set_class_id(best.class_id);
+                    }
+                    self.lens_status[active_idx] = TrackStatus::Assist;
+                    self.push_trail(updated);
+
+                    if let Some(ref f) = self.last_aux_frame {
+                        self.aux_template = Some(f.extract_patch(
+                            updated.cx, updated.cy, updated.w, updated.h, PATCH_SIZE,
+                        ));
+                    }
+
+                    // Aux에서 고신뢰도 Lock 시 UW 칼만도 동기화 보정
+                    let depth_hint = if self.last_distance_m > 0.5 { self.last_distance_m } else { 3.5 };
+                    if let Some(uw_proj) = self.calibration.project_bbox(
+                        self.active_main_lens,
+                        LensRole::UltraWide,
+                        updated,
+                        depth_hint,
+                    ) {
+                        self.uw_kf.update(uw_proj, best.confidence * 0.6);
+                    }
+                }
+            }
+        }
+
+        if self.has_target {
+            let uw_box = if self.uw_lost_frames <= 6 { Some(self.uw_kf.current_bbox()) } else { None };
+            let aux_box = if self.aux_lost_frames <= 6 { Some(self.aux_kf.current_bbox()) } else { None };
+            self.update_depth_and_speed(uw_box, aux_box, dt);
+            self.update_lens_recommendation();
+        }
+    }
+
+    /// 현재 추적 중인 타겟과 가장 잘 일치하는 YOLO 탐지 박스 선택 (클래스 일치 + IoU + 중심 거리)
+    fn match_target_detection(&self, dets: &[Detection], pred: BBox) -> Option<Detection> {
+        let mut best: Option<(Detection, f32)> = None;
+        for &d in dets {
+            let class_bonus = if self.target_class_id >= 0 && d.class_id == self.target_class_id {
+                0.35
+            } else if self.target_class_id < 0 {
+                0.15
+            } else {
+                -0.25
+            };
+            let iou = pred.iou(&d.bbox);
+            let center_dist = (pred.cx - d.bbox.cx).hypot(pred.cy - d.bbox.cy);
+            if iou < 0.05 && center_dist > 0.25 {
+                continue;
+            }
+            let dist_score = (1.0 - center_dist * 3.0).clamp(0.0, 1.0);
+            let total = iou * 0.55 + dist_score * 0.25 + d.confidence * 0.20 + class_bonus;
+            if total > 0.35 && best.map_or(true, |(_, bs)| total > bs) {
+                best = Some((d, total));
+            }
+        }
+        best.map(|(d, _)| d)
+    }
+
+    /// 고속 Luma 프레임 처리 (YOLO 추론 사이 프레임 보간 + FPS/거리/핸드오버 유지)
     pub fn process_frame(&mut self, meta: FrameMeta, luma: LumaFrame) {
         let start = Instant::now();
         self.frame_counter += 1;
         self.last_jni_ms = meta.jni_latency_ms;
 
-        // 렌즈별 입력 FPS EMA 갱신
         let idx = meta.role.index();
         let prev_ts = self.last_frame_ts[idx];
         if prev_ts > 0 && meta.timestamp_ns > prev_ts {
@@ -237,7 +427,6 @@ impl MultiCamTrackerEngine {
         }
         self.last_frame_ts[idx] = meta.timestamp_ns;
 
-        // 발열 심각(SEVERE=3 이상) 시 짝수 프레임 스킵해 발열 억제
         if self.thermal_status >= 3 && self.frame_counter % 2 == 0 {
             self.dropped_frames = self.dropped_frames.saturating_add(1);
             return;
@@ -249,7 +438,10 @@ impl MultiCamTrackerEngine {
         }
 
         self.update_lens_recommendation();
-        self.last_infer_ms = start.elapsed().as_secs_f32() * 1000.0;
+        let track_ms = start.elapsed().as_secs_f32() * 1000.0;
+        if self.last_infer_ms <= 0.1 {
+            self.last_infer_ms = track_ms;
+        }
     }
 
     fn handle_uw_frame(&mut self, meta: FrameMeta, luma: LumaFrame) {
@@ -272,25 +464,13 @@ impl MultiCamTrackerEngine {
         }
 
         if let Some(ref tpl) = self.uw_template {
-            if let Some((matched, conf)) = self.detector.refine_roi(&luma, pred, tpl) {
-                let updated = self.uw_kf.update(matched, conf);
+            if let Some((matched, conf)) = self.ncc_backup.refine_roi(&luma, pred, tpl) {
+                self.uw_kf.update(matched, conf * 0.65);
                 self.uw_lost_frames = 0;
-                self.last_confidence = conf;
                 self.lens_status[LensRole::UltraWide.index()] = TrackStatus::Locked;
-
-                // 템플릿 완만한 적응 업데이트 (드리프트 방지)
-                if conf > 0.65 {
-                    let fresh = luma.extract_patch(updated.cx, updated.cy, updated.w, updated.h, PATCH_SIZE);
-                    if let Some(ref mut t) = self.uw_template {
-                        for (old, new_v) in t.iter_mut().zip(fresh.iter()) {
-                            *old = *old * 0.92 + *new_v * 0.08;
-                        }
-                    }
-                }
             } else {
                 self.uw_lost_frames += 1;
-                self.last_confidence *= 0.85;
-                self.lens_status[LensRole::UltraWide.index()] = if self.uw_lost_frames > 15 {
+                self.lens_status[LensRole::UltraWide.index()] = if self.uw_lost_frames > 18 {
                     TrackStatus::Lost
                 } else {
                     TrackStatus::Searching
@@ -298,23 +478,21 @@ impl MultiCamTrackerEngine {
             }
         }
 
-        // 2-스트림 폴백이거나 보조 캠이 놓친 경우: UW 좌표를 메인 화면에 투영해 즉시 복구
         let uw_box = self.uw_kf.current_bbox();
         if self.stream_mode == 2 || self.aux_lost_frames > 5 {
-            let depth_hint = if self.last_distance_m > 0.5 { self.last_distance_m } else { 4.0 };
+            let depth_hint = if self.last_distance_m > 0.5 { self.last_distance_m } else { 3.5 };
             if let Some(proj) = self.calibration.project_bbox(
                 LensRole::UltraWide,
                 self.active_main_lens,
                 uw_box,
                 depth_hint,
             ) {
-                self.aux_kf.update(proj, 0.55);
+                self.aux_kf.update(proj, 0.50);
                 self.push_trail(proj);
             }
         }
 
-        // 거리 및 속도 갱신
-        let aux_box = if self.aux_kf.is_initialized() && self.aux_lost_frames <= 5 {
+        let aux_box = if self.aux_kf.is_initialized() && self.aux_lost_frames <= 6 {
             Some(self.aux_kf.current_bbox())
         } else {
             None
@@ -346,8 +524,7 @@ impl MultiCamTrackerEngine {
             return;
         }
 
-        // 초광각 추적 좌표를 현재 메인 렌즈로 투영한 prior 결합
-        let depth_hint = if self.last_distance_m > 0.5 { self.last_distance_m } else { 4.0 };
+        let depth_hint = if self.last_distance_m > 0.5 { self.last_distance_m } else { 3.5 };
         let uw_proj = self.calibration.project_bbox(
             LensRole::UltraWide,
             self.active_main_lens,
@@ -357,11 +534,7 @@ impl MultiCamTrackerEngine {
 
         let pred = if self.aux_kf.is_initialized() {
             let p = self.aux_kf.predict(dt);
-            if self.aux_lost_frames > 3 {
-                uw_proj.unwrap_or(p)
-            } else {
-                p
-            }
+            if self.aux_lost_frames > 4 { uw_proj.unwrap_or(p) } else { p }
         } else {
             uw_proj.unwrap_or(BBox { cx: 0.5, cy: 0.5, w: 0.18, h: 0.22 })
         };
@@ -371,20 +544,18 @@ impl MultiCamTrackerEngine {
         }
 
         if let Some(ref tpl) = self.aux_template {
-            if let Some((matched, conf)) = self.detector.refine_roi(&luma, pred, tpl) {
-                let updated = self.aux_kf.update(matched, conf);
+            if let Some((matched, conf)) = self.ncc_backup.refine_roi(&luma, pred, tpl) {
+                let updated = self.aux_kf.update(matched, conf * 0.65);
                 self.aux_lost_frames = 0;
-                self.last_confidence = (self.last_confidence * 0.4 + conf * 0.6).clamp(0.0, 0.99);
                 self.lens_status[active_idx] = TrackStatus::Assist;
                 self.push_trail(updated);
             } else {
                 self.aux_lost_frames += 1;
-                // 보조 캠이 놓쳐도 초광각 투영 좌표로 즉시 핸드오버 재포착 준비
                 if let Some(proj) = uw_proj {
-                    self.aux_kf.update(proj, 0.4);
+                    self.aux_kf.update(proj, 0.40);
                     self.push_trail(proj);
                 }
-                self.lens_status[active_idx] = if self.aux_lost_frames > 12 {
+                self.lens_status[active_idx] = if self.aux_lost_frames > 15 {
                     TrackStatus::Lost
                 } else {
                     TrackStatus::Searching
@@ -392,8 +563,8 @@ impl MultiCamTrackerEngine {
             }
         }
 
-        let uw_box = if self.uw_lost_frames <= 5 { Some(self.uw_kf.current_bbox()) } else { None };
-        let aux_box = if self.aux_lost_frames <= 5 { Some(self.aux_kf.current_bbox()) } else { None };
+        let uw_box = if self.uw_lost_frames <= 6 { Some(self.uw_kf.current_bbox()) } else { None };
+        let aux_box = if self.aux_lost_frames <= 6 { Some(self.aux_kf.current_bbox()) } else { None };
         self.update_depth_and_speed(uw_box, aux_box, dt);
         self.last_aux_frame = Some(luma);
     }
@@ -410,7 +581,6 @@ impl MultiCamTrackerEngine {
         self.last_distance_m = dist_m;
         self.last_depth_source = src;
 
-        // 횡방향 속도(v_trans = Z * ω) + 종방향 속도(v_rad) 합성
         let (vx_norm, vy_norm) = self.aux_kf.velocity_norm_per_sec();
         let lens = self.calibration.lens(self.active_main_lens);
         let hfov_rad = lens.hfov_deg.to_radians();
@@ -421,7 +591,6 @@ impl MultiCamTrackerEngine {
         self.last_speed_mps = self.last_speed_mps * 0.75 + speed.clamp(0.0, 60.0) * 0.25;
     }
 
-    /// 거리 및 바운딩 박스 크기 기반 광각 <-> 망원 자동 추천 (히스테리시스 포함)
     fn update_lens_recommendation(&mut self) {
         if !self.has_target || !self.calibration.is_configured(LensRole::Tele) {
             self.recommended_main_lens = LensRole::Wide;
@@ -432,7 +601,6 @@ impl MultiCamTrackerEngine {
 
         match self.active_main_lens {
             LensRole::Wide => {
-                // 타겟이 8m 이상 멀어지고 박스 크기가 작으면 망원 추천
                 if dist >= 8.0 && main_box.w < 0.22 && main_box.h < 0.25 {
                     self.recommended_main_lens = LensRole::Tele;
                 } else {
@@ -440,7 +608,6 @@ impl MultiCamTrackerEngine {
                 }
             }
             LensRole::Tele => {
-                // 타겟이 5.5m 이내로 가까워지거나 화면을 너무 채우면 광각 복귀
                 if dist <= 5.5 || main_box.w > 0.65 || main_box.h > 0.70 || self.aux_lost_frames > 10 {
                     self.recommended_main_lens = LensRole::Wide;
                 } else {
@@ -474,6 +641,7 @@ impl MultiCamTrackerEngine {
             recommended_main_lens: self.recommended_main_lens,
             stream_mode: self.stream_mode,
             has_target: self.has_target,
+            target_class_id: self.target_class_id,
             target_box_main: main_box,
             target_box_uw: self.uw_kf.current_bbox(),
             distance_m: self.last_distance_m,
@@ -488,6 +656,7 @@ impl MultiCamTrackerEngine {
             dropped_frames: self.dropped_frames,
             thermal_status: self.thermal_status,
             trail: self.trail.iter().copied().collect(),
+            candidates: self.latest_candidates.iter().take(MAX_CANDIDATE_DETECTIONS).copied().collect(),
         }
     }
 }

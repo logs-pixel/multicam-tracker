@@ -14,6 +14,7 @@ import com.example.multicamtracker.camera.PhysicalFrameMeta
 import com.example.multicamtracker.camera.StreamMode
 import com.example.multicamtracker.jni.NativeTrackerBridge
 import com.example.multicamtracker.jni.TelemetrySnapshot
+import com.example.multicamtracker.jni.YoloOnnxRunner
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -22,9 +23,11 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicInteger
 
 class TrackerViewModel(application: Application) : AndroidViewModel(application), FrameSink {
     private val bridge = NativeTrackerBridge()
+    private val yoloRunner = YoloOnnxRunner(application, bridge)
     private val cameraManager = LogicalCameraManager(application, this)
     private val powerManager = application.getSystemService(Context.POWER_SERVICE) as PowerManager
 
@@ -38,6 +41,7 @@ class TrackerViewModel(application: Application) : AndroidViewModel(application)
     val errorMessage: StateFlow<String?> = _errorMessage.asStateFlow()
 
     private var pollJob: Job? = null
+    private val uwFrameCounter = AtomicInteger(0)
 
     private val thermalListener = PowerManager.OnThermalStatusChangedListener { status ->
         bridge.setThermalStatus(status)
@@ -105,7 +109,20 @@ class TrackerViewModel(application: Application) : AndroidViewModel(application)
         meta: PhysicalFrameMeta?,
         capturedElapsedNs: Long
     ) {
+        // 1) Rust 고속 칼만/NCC 보간 + FPS/메타데이터 갱신
         bridge.submitImage(role, image, meta, capturedElapsedNs)
+
+        // 2) YOLOv8n ONNX 비동기 추론 투입 (Latest-Frame-Wins)
+        val isDualFallback = cameraManager.currentStreamMode == StreamMode.DUAL_STREAM_FALLBACK
+        val shouldRunYolo = when {
+            isDualFallback && role == LensRole.ULTRA_WIDE -> true
+            !isDualFallback && role != LensRole.ULTRA_WIDE -> true
+            !isDualFallback && role == LensRole.ULTRA_WIDE -> (uwFrameCounter.incrementAndGet() % 4 == 0)
+            else -> false
+        }
+        if (shouldRunYolo) {
+            yoloRunner.trySubmitFrame(role, image, image.timestamp)
+        }
     }
 
     override fun onStreamModeChanged(mode: StreamMode, activeMainRole: LensRole) {
@@ -120,6 +137,7 @@ class TrackerViewModel(application: Application) : AndroidViewModel(application)
         pollJob?.cancel()
         cameraManager.stop()
         runCatching { powerManager.removeThermalStatusListener(thermalListener) }
+        yoloRunner.close()
         bridge.close()
         super.onCleared()
     }

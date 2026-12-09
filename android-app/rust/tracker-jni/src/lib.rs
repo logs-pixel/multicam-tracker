@@ -6,7 +6,7 @@ use jni::objects::{JByteBuffer, JClass, JFloatArray};
 use jni::sys::{jfloat, jint, jlong};
 use jni::JNIEnv;
 use parking_lot::Mutex;
-use tracker_core::yuv::LumaFrame;
+use tracker_core::yuv::{yuv420_to_yolo_chw_tensor, LetterboxInfo, LumaFrame};
 use tracker_core::{FrameMeta, LensCalibration, LensRole, MultiCamTrackerEngine};
 
 struct EngineHandle {
@@ -70,6 +70,7 @@ pub extern "system" fn Java_com_example_multicamtracker_jni_NativeTrackerBridge_
     pose_trans_arr: JFloatArray,
     active_w: jint,
     active_h: jint,
+    sensor_orientation: jint,
 ) {
     let mut intrinsic = [0.0f32; 5];
     let mut pose_rot = [0.0f32; 4];
@@ -91,6 +92,7 @@ pub extern "system" fn Java_com_example_multicamtracker_jni_NativeTrackerBridge_
         pose_translation: pose_trans,
         active_w: active_w.max(1) as u32,
         active_h: active_h.max(1) as u32,
+        sensor_orientation: sensor_orientation.clamp(0, 360) as u16,
     };
 
     with_handle(handle_ptr, |engine| {
@@ -175,18 +177,21 @@ pub extern "system" fn Java_com_example_multicamtracker_jni_NativeTrackerBridge_
 
     let y_slice = unsafe { slice::from_raw_parts(ptr as *const u8, cap) };
     let role = LensRole::from_u8(role_id as u8);
-    // 추적 성능과 발열 균형을 위해 UW=160x120, Aux=200x112로 고속 다운샘플
+    let rotation_deg = with_handle(handle_ptr, |e| e.lens_orientation(role)).unwrap_or(90);
+
+    // 세로(Portrait) 비율에 맞춰 회전 다운샘플링
     let (dst_w, dst_h) = match role {
-        LensRole::UltraWide => (160, 120),
-        _ => (200, 112),
+        LensRole::UltraWide => (120, 160),
+        _ => (112, 200),
     };
-    let luma = LumaFrame::from_y_plane_downsampled(
+    let luma = LumaFrame::from_y_plane_rotated(
         y_slice,
         width.max(1) as usize,
         height.max(1) as usize,
         row_stride.max(width) as usize,
         dst_w,
         dst_h,
+        rotation_deg,
     );
 
     let meta = FrameMeta {
@@ -206,6 +211,103 @@ pub extern "system" fn Java_com_example_multicamtracker_jni_NativeTrackerBridge_
     });
 }
 
+/// YUV_420_888 -> 세로 정방향 320x320 Letterbox RGB Float32 텐서 고속 변환 (Rust Rayon)
+/// out_letterbox_meta: [scale, pad_x, pad_y, upright_w, upright_h]
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_com_example_multicamtracker_jni_NativeTrackerBridge_nativePrepareYoloTensor(
+    env: JNIEnv,
+    _class: JClass,
+    handle_ptr: jlong,
+    role_id: jint,
+    y_buf: JByteBuffer,
+    u_buf: JByteBuffer,
+    v_buf: JByteBuffer,
+    width: jint,
+    height: jint,
+    y_row_stride: jint,
+    uv_row_stride: jint,
+    uv_pixel_stride: jint,
+    input_size: jint,
+    out_tensor_buf: JByteBuffer,
+    out_meta_arr: JFloatArray,
+) {
+    let y_ptr = match env.get_direct_buffer_address(&y_buf) { Ok(p) if !p.is_null() => p, _ => return };
+    let y_cap = match env.get_direct_buffer_capacity(&y_buf) { Ok(c) if c > 0 => c, _ => return };
+    let u_ptr = match env.get_direct_buffer_address(&u_buf) { Ok(p) if !p.is_null() => p, _ => return };
+    let u_cap = match env.get_direct_buffer_capacity(&u_buf) { Ok(c) if c > 0 => c, _ => return };
+    let v_ptr = match env.get_direct_buffer_address(&v_buf) { Ok(p) if !p.is_null() => p, _ => return };
+    let v_cap = match env.get_direct_buffer_capacity(&v_buf) { Ok(c) if c > 0 => c, _ => return };
+
+    let out_ptr = match env.get_direct_buffer_address(&out_tensor_buf) { Ok(p) if !p.is_null() => p, _ => return };
+    let out_cap = match env.get_direct_buffer_capacity(&out_tensor_buf) { Ok(c) if c > 0 => c, _ => return };
+
+    let role = LensRole::from_u8(role_id as u8);
+    let rotation_deg = with_handle(handle_ptr, |e| e.lens_orientation(role)).unwrap_or(90);
+
+    let y_slice = unsafe { slice::from_raw_parts(y_ptr as *const u8, y_cap) };
+    let u_slice = unsafe { slice::from_raw_parts(u_ptr as *const u8, u_cap) };
+    let v_slice = unsafe { slice::from_raw_parts(v_ptr as *const u8, v_cap) };
+    let out_f32 = unsafe { slice::from_raw_parts_mut(out_ptr as *mut f32, out_cap / 4) };
+
+    let lb = yuv420_to_yolo_chw_tensor(
+        y_slice,
+        u_slice,
+        v_slice,
+        width.max(1) as usize,
+        height.max(1) as usize,
+        y_row_stride.max(width) as usize,
+        uv_row_stride.max(1) as usize,
+        uv_pixel_stride.max(1) as usize,
+        rotation_deg,
+        input_size.max(32) as usize,
+        out_f32,
+    );
+
+    let meta_out = [lb.scale, lb.pad_x, lb.pad_y, lb.upright_w, lb.upright_h];
+    let _ = env.set_float_array_region(&out_meta_arr, 0, &meta_out);
+}
+
+/// ONNX Runtime YOLOv8 출력 텐서 [1, 84, N] -> Rust 디코딩 + NMS + 칼만/핸드오버 융합
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_com_example_multicamtracker_jni_NativeTrackerBridge_nativeIngestYoloOutput(
+    env: JNIEnv,
+    _class: JClass,
+    handle_ptr: jlong,
+    role_id: jint,
+    raw_output: JFloatArray,
+    input_size: jint,
+    scale: jfloat,
+    pad_x: jfloat,
+    pad_y: jfloat,
+    upright_w: jfloat,
+    upright_h: jfloat,
+    infer_ms: jfloat,
+    timestamp_ns: jlong,
+) {
+    let len = match env.get_array_length(&raw_output) {
+        Ok(n) if n > 0 => n as usize,
+        _ => return,
+    };
+    let mut buf = vec![0.0f32; len];
+    if env.get_float_array_region(&raw_output, 0, &mut buf).is_err() {
+        return;
+    }
+    let lb = LetterboxInfo {
+        input_size: input_size.max(32) as usize,
+        scale,
+        pad_x,
+        pad_y,
+        upright_w,
+        upright_h,
+    };
+    let role = LensRole::from_u8(role_id as u8);
+    with_handle(handle_ptr, |engine| {
+        engine.ingest_yolo_output(role, &buf, lb, infer_ms, timestamp_ns);
+    });
+}
+
 #[no_mangle]
 pub extern "system" fn Java_com_example_multicamtracker_jni_NativeTrackerBridge_nativePollTelemetry(
     env: JNIEnv,
@@ -218,7 +320,7 @@ pub extern "system" fn Java_com_example_multicamtracker_jni_NativeTrackerBridge_
         _ => return 0,
     };
     let cap = match env.get_direct_buffer_capacity(&out_buffer) {
-        Ok(c) if c >= 320 => c,
+        Ok(c) if c >= 768 => c,
         _ => return 0,
     };
 

@@ -36,6 +36,23 @@ data class NormBBox(
 
 data class TrailPt(val x: Float, val y: Float)
 
+data class CandidateBox(
+    val bbox: NormBBox,
+    val confidence: Float,
+    val classId: Int
+)
+
+object CocoLabels {
+    private val map = mapOf(
+        0 to "사람", 1 to "자전거", 2 to "자동차", 3 to "오토바이", 4 to "비행기",
+        5 to "버스", 6 to "기차", 7 to "트럭", 8 to "보트", 14 to "새",
+        15 to "고양이", 16 to "강아지", 24 to "백팩", 26 to "가방", 39 to "병",
+        41 to "컵", 56 to "의자", 57 to "소파", 60 to "테이블", 62 to "모니터",
+        63 to "노트북", 64 to "마우스", 66 to "키보드", 67 to "스마트폰", 73 to "책"
+    )
+    fun nameFor(classId: Int): String = if (classId < 0) "타겟" else map[classId] ?: "객체#$classId"
+}
+
 data class TelemetrySnapshot(
     val uwStatus: TrackStatus = TrackStatus.STANDBY,
     val wideStatus: TrackStatus = TrackStatus.STANDBY,
@@ -44,6 +61,7 @@ data class TelemetrySnapshot(
     val recommendedMainLens: LensRole = LensRole.WIDE,
     val streamMode: Int = 3,
     val hasTarget: Boolean = false,
+    val targetClassId: Int = -1,
     val depthSource: DepthSource = DepthSource.NONE,
     val thermalStatus: Int = 0,
     val droppedFrames: Int = 0,
@@ -59,7 +77,8 @@ data class TelemetrySnapshot(
     val teleFps: Float = 0f,
     val inferLatencyMs: Float = 0f,
     val jniLatencyMs: Float = 0f,
-    val trail: List<TrailPt> = emptyList()
+    val trail: List<TrailPt> = emptyList(),
+    val candidates: List<CandidateBox> = emptyList()
 ) {
     companion object {
         fun fromDirectBuffer(buf: ByteBuffer): TelemetrySnapshot {
@@ -77,7 +96,10 @@ data class TelemetrySnapshot(
 
             val thermal = buf.get().toInt() and 0xFF
             val trailLen = (buf.get().toInt() and 0xFF).coerceAtMost(24)
-            buf.get(); buf.get() // padding
+            val candLen = (buf.get().toInt() and 0xFF).coerceAtMost(8)
+            buf.get() // pad
+            val targetClassId = buf.short.toInt()
+            buf.get(); buf.get() // pad
 
             val dropped = buf.int
 
@@ -101,6 +123,17 @@ data class TelemetrySnapshot(
                 trail.add(TrailPt(buf.float, buf.float))
             }
 
+            val candidates = ArrayList<CandidateBox>(candLen)
+            for (i in 0 until candLen) {
+                val cx = buf.float
+                val cy = buf.float
+                val w = buf.float
+                val h = buf.float
+                val cConf = buf.float
+                val clsId = buf.float.toInt()
+                candidates.add(CandidateBox(NormBBox(cx, cy, w, h), cConf, clsId))
+            }
+
             return TelemetrySnapshot(
                 uwStatus = sUw,
                 wideStatus = sWide,
@@ -109,6 +142,7 @@ data class TelemetrySnapshot(
                 recommendedMainLens = rec,
                 streamMode = streamMode,
                 hasTarget = hasTarget,
+                targetClassId = targetClassId,
                 depthSource = depthSource,
                 thermalStatus = thermal,
                 droppedFrames = dropped,
@@ -124,7 +158,8 @@ data class TelemetrySnapshot(
                 teleFps = teleFps,
                 inferLatencyMs = inferMs,
                 jniLatencyMs = jniMs,
-                trail = trail
+                trail = trail,
+                candidates = candidates
             )
         }
     }
