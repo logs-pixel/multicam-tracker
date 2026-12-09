@@ -1,0 +1,21 @@
+[workspace]
+members = ["tracker-core", "tracker-jni"]
+resolver = "2"
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+
+[workspace.dependencies]
+nalgebra = "0.33"
+rayon = "1.10"
+parking_lot = "0.12"
+thiserror = "2.0"
+log = "0.4"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

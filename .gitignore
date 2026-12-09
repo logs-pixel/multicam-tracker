@@ -6,3 +6,7 @@ dist
 .env
 .env.*
 !.env.example
+android-app/.gradle
+android-app/app/build
+android-app/rust/target
+android-app/app/src/main/jniLibs

@@ -1,0 +1,15 @@
+[package]
+name = "tracker-jni"
+edition.workspace = true
+version.workspace = true
+
+[lib]
+name = "multicam_tracker"
+crate-type = ["cdylib"]
+
+[dependencies]
+tracker-core = { path = "../tracker-core" }
+jni = "0.21"
+android_logger = "0.14"
+log.workspace = true
+parking_lot.workspace = true
