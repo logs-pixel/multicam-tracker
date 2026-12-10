@@ -61,14 +61,11 @@ class TrackerViewModel(application: Application) : AndroidViewModel(application)
     private val _realityViewMode = MutableStateFlow(false)
     val realityViewMode: StateFlow<Boolean> = _realityViewMode.asStateFlow()
 
-    private val _pipEnabled = MutableStateFlow(true)
+    private val _pipEnabled = MutableStateFlow(false)
     val pipEnabled: StateFlow<Boolean> = _pipEnabled.asStateFlow()
 
     private val _pipLensRole = MutableStateFlow(LensRole.ULTRA_WIDE)
     val pipLensRole: StateFlow<LensRole> = _pipLensRole.asStateFlow()
-
-    private val _ar3dEnabled = MutableStateFlow(true)
-    val ar3dEnabled: StateFlow<Boolean> = _ar3dEnabled.asStateFlow()
 
     private val _geofenceEnabled = MutableStateFlow(false)
     val geofenceEnabled: StateFlow<Boolean> = _geofenceEnabled.asStateFlow()
@@ -108,7 +105,7 @@ class TrackerViewModel(application: Application) : AndroidViewModel(application)
                 }
                 Sensor.TYPE_ACCELEROMETER -> {
                     val pitch = atan2(event.values[2].toDouble(), event.values[1].toDouble()).toFloat()
-                    _pitchRad.value = _pitchRad.value * 0.85f + pitch * 0.15f
+                    _pitchRad.value = _pitchRad.value * 0.86f + pitch * 0.14f
                 }
             }
         }
@@ -152,37 +149,46 @@ class TrackerViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun swapMainAndPip() {
+        hapticClick()
         _autoLensSwitch.value = false
         cameraManager.swapMainAndPip()
     }
 
     fun onPreviewTapped(normX: Float, normY: Float) {
+        hapticClick()
         bridge.setTargetTap(normX, normY)
     }
 
     fun clearTargets() {
+        hapticClick()
         bridge.clearTarget()
         prevInsideBySlot.clear()
         _geofenceAlertText.value = null
     }
 
     fun setLensControl(auto: Boolean, manualRole: LensRole? = null) {
+        hapticClick()
         _autoLensSwitch.value = auto
         if (!auto && manualRole != null) {
             cameraManager.switchMainLens(manualRole, force = true)
         }
     }
 
-    fun setClassFilter(filter: ClassFilter) {
-        _classFilter.value = filter
-        bridge.setClassFilter(filter)
+    fun cycleClassFilter() {
+        hapticClick()
+        val entries = ClassFilter.entries
+        val next = entries[(entries.indexOf(_classFilter.value) + 1) % entries.size]
+        _classFilter.value = next
+        bridge.setClassFilter(next)
     }
 
-    fun toggleRealityView() {
-        _realityViewMode.value = !_realityViewMode.value
+    fun setRealityView(enabled: Boolean) {
+        hapticClick()
+        _realityViewMode.value = enabled
     }
 
     fun togglePip() {
+        hapticClick()
         val next = !_pipEnabled.value
         _pipEnabled.value = next
         if (!next) {
@@ -190,11 +196,8 @@ class TrackerViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun toggleAr3d() {
-        _ar3dEnabled.value = !_ar3dEnabled.value
-    }
-
     fun toggleGeofence() {
+        hapticClick()
         val next = !_geofenceEnabled.value
         _geofenceEnabled.value = next
         prevInsideBySlot.clear()
@@ -207,10 +210,16 @@ class TrackerViewModel(application: Application) : AndroidViewModel(application)
             _errorMessage.value = error
         } else if (recording) {
             _lastRecordedVideoUri.value = null
-            _statusBanner.value = "HUD 포함 MP4 영상 녹화 중..."
+            _statusBanner.value = "MP4 녹화 중"
         } else if (savedUri != null) {
             _lastRecordedVideoUri.value = savedUri
-            _statusBanner.value = "갤러리(Movies/MultiCamTracker)에 MP4 저장 완료!"
+            _statusBanner.value = "갤러리에 저장되었어요"
+        }
+    }
+
+    private fun hapticClick() {
+        runCatching {
+            vibrator?.vibrate(VibrationEffect.createPredefined(VibrationEffect.EFFECT_CLICK))
         }
     }
 
@@ -226,7 +235,7 @@ class TrackerViewModel(application: Application) : AndroidViewModel(application)
                 if (_autoLensSwitch.value && snap.hasTarget && snap.recommendedMainLens != snap.activeMainLens) {
                     cameraManager.switchMainLens(snap.recommendedMainLens, force = false)
                 }
-                delay(33L)
+                delay(16L) // 60Hz 초저지연 HUD 갱신
             }
         }
     }
@@ -236,7 +245,6 @@ class TrackerViewModel(application: Application) : AndroidViewModel(application)
         val now = SystemClock.elapsedRealtime()
         var triggeredMsg: String? = null
 
-        // 잠긴 타겟이 있으면 타겟 기준, 없으면 후보 객체 중 첫 번째 기준
         if (snap.targets.isNotEmpty()) {
             for (t in snap.targets) {
                 val inside = t.bbox.cx in 0.22f..0.78f && t.bbox.cy in 0.25f..0.75f
@@ -244,8 +252,8 @@ class TrackerViewModel(application: Application) : AndroidViewModel(application)
                 prevInsideBySlot[t.slotId] = inside
                 if (prev != null && prev != inside) {
                     val action = if (inside) "구역 침입" else "구역 이탈"
-                    triggeredMsg = "⚠ #${t.slotId} ${CocoLabels.nameFor(t.classId)} $action 감지!"
-                } else if (inside && _geofenceAlertText.value != null && now - lastAlertElapsedMs < 2000L) {
+                    triggeredMsg = "#${t.slotId} ${CocoLabels.nameFor(t.classId)} $action"
+                } else if (inside && _geofenceAlertText.value != null && now - lastAlertElapsedMs < 1800L) {
                     triggeredMsg = _geofenceAlertText.value
                 }
             }
@@ -254,7 +262,7 @@ class TrackerViewModel(application: Application) : AndroidViewModel(application)
                 it.bbox.cx in 0.22f..0.78f && it.bbox.cy in 0.25f..0.75f
             }
             if (intruded != null) {
-                triggeredMsg = "⚠ ${CocoLabels.nameFor(intruded.classId)} 구역 침입 감지!"
+                triggeredMsg = "${CocoLabels.nameFor(intruded.classId)} 구역 침입"
             }
         }
 
@@ -262,19 +270,11 @@ class TrackerViewModel(application: Application) : AndroidViewModel(application)
             _geofenceAlertText.value = triggeredMsg
             if (now - lastAlertElapsedMs >= 1500L) {
                 lastAlertElapsedMs = now
-                triggerAlertFeedback()
+                runCatching { vibrator?.vibrate(VibrationEffect.createOneShot(160L, VibrationEffect.DEFAULT_AMPLITUDE)) }
+                runCatching { toneGen?.startTone(ToneGenerator.TONE_PROP_BEEP2, 140) }
             }
         } else if (now - lastAlertElapsedMs > 1800L) {
             _geofenceAlertText.value = null
-        }
-    }
-
-    private fun triggerAlertFeedback() {
-        runCatching {
-            vibrator?.vibrate(VibrationEffect.createOneShot(180L, VibrationEffect.DEFAULT_AMPLITUDE))
-        }
-        runCatching {
-            toneGen?.startTone(ToneGenerator.TONE_PROP_BEEP2, 160)
         }
     }
 
@@ -291,7 +291,7 @@ class TrackerViewModel(application: Application) : AndroidViewModel(application)
         val shouldRunYolo = when (mode) {
             StreamMode.DUAL_STREAM_FALLBACK -> role == LensRole.ULTRA_WIDE
             StreamMode.ALL_THREE_TRIPLE, StreamMode.ALL_THREE_QUAD -> {
-                if (role == mainRole) true else (auxYoloCounter.incrementAndGet() % 4 == 0)
+                if (role == mainRole) true else (auxYoloCounter.incrementAndGet() % 5 == 0)
             }
         }
         if (shouldRunYolo) {

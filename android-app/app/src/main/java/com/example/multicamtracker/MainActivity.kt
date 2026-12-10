@@ -29,6 +29,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.multicamtracker.camera.LensRole
 import com.example.multicamtracker.recording.ScreenRecorderService
 import com.example.multicamtracker.ui.CameraPreviewSurface
 import com.example.multicamtracker.ui.PipPreviewSurface
@@ -98,7 +99,6 @@ class MainActivity : ComponentActivity() {
                 val realityViewMode by viewModel.realityViewMode.collectAsStateWithLifecycle()
                 val pipEnabled by viewModel.pipEnabled.collectAsStateWithLifecycle()
                 val pipLensRole by viewModel.pipLensRole.collectAsStateWithLifecycle()
-                val ar3dEnabled by viewModel.ar3dEnabled.collectAsStateWithLifecycle()
                 val geofenceEnabled by viewModel.geofenceEnabled.collectAsStateWithLifecycle()
                 val geofenceAlertText by viewModel.geofenceAlertText.collectAsStateWithLifecycle()
                 val pitchRad by viewModel.pitchRad.collectAsStateWithLifecycle()
@@ -108,7 +108,7 @@ class MainActivity : ComponentActivity() {
                 val errorMsg by viewModel.errorMessage.collectAsStateWithLifecycle()
 
                 Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
-                    // 1) 카메라 3:4 프리뷰 + 추적 오버레이 (리얼리티뷰 중에도 백그라운드에서 카메라 세션 유지)
+                    // 1) 3:4 무왜곡 카메라 프리뷰 (리얼리티뷰 중에도 백그라운드에서 카메라 세션 유지)
                     Box(
                         modifier = Modifier
                             .align(Alignment.Center)
@@ -123,14 +123,13 @@ class MainActivity : ComponentActivity() {
                         if (!realityViewMode) {
                             TrackingCanvasOverlay(
                                 telemetry = telemetry,
-                                ar3dEnabled = ar3dEnabled,
                                 geofenceEnabled = geofenceEnabled,
                                 geofenceAlert = geofenceAlertText != null
                             )
                         }
                     }
 
-                    // 2) 테슬라 스타일 실시간 3D 리얼리티뷰 모드
+                    // 2) 테슬라 FSD 스타일 하이퍼-리얼 3D 리얼리티뷰
                     if (realityViewMode) {
                         RealityViewCanvas(
                             telemetry = telemetry,
@@ -140,16 +139,21 @@ class MainActivity : ComponentActivity() {
                         )
                     }
 
-                    // 3) PIP 보조 물리 렌즈 실시간 미니 프리뷰 (우측 상단, 탭하면 메인↔PIP 스왑)
+                    // 3) 애플 FaceTime 스타일 둥근 PIP 미니 창 (탭하면 메인↔PIP 즉시 스왑)
                     if (pipEnabled && !realityViewMode) {
+                        val pipZoomLabel = when (pipLensRole) {
+                            LensRole.ULTRA_WIDE -> "0.6x"
+                            LensRole.WIDE -> "1x"
+                            LensRole.TELE -> "3x"
+                        }
                         Box(
                             modifier = Modifier
                                 .align(Alignment.TopEnd)
                                 .statusBarsPadding()
-                                .padding(top = 92.dp, end = 12.dp)
+                                .padding(top = 68.dp, end = 16.dp)
                                 .size(width = 96.dp, height = 128.dp)
-                                .clip(RoundedCornerShape(10.dp))
-                                .border(1.5.dp, Color(0xFF38BDF8), RoundedCornerShape(10.dp))
+                                .clip(RoundedCornerShape(16.dp))
+                                .border(1.5.dp, Color(0x55FFFFFF), RoundedCornerShape(16.dp))
                                 .background(Color.Black)
                         ) {
                             PipPreviewSurface(
@@ -158,26 +162,27 @@ class MainActivity : ComponentActivity() {
                                 onSwapClick = viewModel::swapMainAndPip
                             )
                             Text(
-                                text = "PIP · ${pipLensRole.label}",
+                                text = pipZoomLabel,
                                 color = Color.White,
-                                fontSize = 9.sp,
+                                fontSize = 10.sp,
                                 fontWeight = FontWeight.Bold,
                                 modifier = Modifier
-                                    .align(Alignment.TopStart)
-                                    .background(Color(0xAA0A101B))
-                                    .padding(horizontal = 5.dp, vertical = 2.dp)
+                                    .align(Alignment.BottomStart)
+                                    .padding(6.dp)
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(Color(0xAA000000))
+                                    .padding(horizontal = 7.dp, vertical = 2.dp)
                             )
                         }
                     }
 
-                    // 4) 전체 화면 상/하단 HUD
+                    // 4) 토스·애플 스타일 미니멀 HUD
                     TelemetryHudOverlay(
                         telemetry = telemetry,
                         autoLensSwitch = autoLens,
                         classFilter = classFilter,
                         realityViewMode = realityViewMode,
                         pipEnabled = pipEnabled,
-                        ar3dEnabled = ar3dEnabled,
                         geofenceEnabled = geofenceEnabled,
                         geofenceAlertText = geofenceAlertText,
                         isVideoRecording = isVideoRecording,
@@ -186,10 +191,9 @@ class MainActivity : ComponentActivity() {
                         errorMessage = errorMsg,
                         onSelectAuto = { viewModel.setLensControl(auto = true) },
                         onSelectLens = { role -> viewModel.setLensControl(auto = false, manualRole = role) },
-                        onSelectFilter = viewModel::setClassFilter,
-                        onToggleRealityView = viewModel::toggleRealityView,
+                        onCycleFilter = viewModel::cycleClassFilter,
+                        onSetRealityView = viewModel::setRealityView,
                         onTogglePip = viewModel::togglePip,
-                        onToggleAr3d = viewModel::toggleAr3d,
                         onToggleGeofence = viewModel::toggleGeofence,
                         onToggleVideoRecord = {
                             if (isVideoRecording) {
@@ -219,14 +223,16 @@ class MainActivity : ComponentActivity() {
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(Color(0xFF0F172A))
+                        .background(Color(0xFF0A0F1A))
                         .padding(24.dp),
                     verticalArrangement = Arrangement.Center,
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     Text(
-                        text = "갤럭시 S25+ 3중 카메라 추적을 위해 카메라 권한이 필요합니다.",
-                        color = Color.White
+                        text = "카메라 권한을 허용해 주세요",
+                        color = Color.White,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.SemiBold
                     )
                     Spacer(modifier = Modifier.height(16.dp))
                     Button(onClick = {
@@ -234,7 +240,7 @@ class MainActivity : ComponentActivity() {
                             arrayOf(Manifest.permission.CAMERA, Manifest.permission.POST_NOTIFICATIONS)
                         )
                     }) {
-                        Text("카메라 권한 허용")
+                        Text("권한 허용")
                     }
                 }
             }

@@ -207,7 +207,7 @@ pub extern "system" fn Java_com_example_multicamtracker_jni_NativeTrackerBridge_
     let role = LensRole::from_u8(role_id as u8);
     let rotation_deg = with_handle(handle_ptr, |e| e.lens_orientation(role)).unwrap_or(90);
 
-    let (dst_w, dst_h) = (120, 160);
+    let (dst_w, dst_h) = (96, 128);
     let luma = LumaFrame::from_y_plane_rotated(
         y_slice,
         width.max(1) as usize,
