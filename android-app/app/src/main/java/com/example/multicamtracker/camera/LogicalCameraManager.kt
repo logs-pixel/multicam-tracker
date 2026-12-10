@@ -25,22 +25,29 @@ interface FrameSink {
         meta: PhysicalFrameMeta?,
         capturedElapsedNs: Long
     )
-    fun onStreamModeChanged(mode: StreamMode, activeMainRole: LensRole)
+    fun onStreamModeChanged(mode: StreamMode, activeMainRole: LensRole, pipRole: LensRole)
     fun onCameraError(message: String)
 }
 
+/**
+ * 갤럭시 S25+ (Snapdragon 8 Elite) 3중 물리 카메라(UW 0.6x / Wide 1x / Tele 3x) 전용 매니저.
+ * - UW(초광각)도 메인 프리뷰로 직접 선택 가능
+ * - PIP(화면 속 화면) 보조 렌즈 실시간 프리뷰 동시 출력 지원
+ * - 3개 물리 카메라 동시 오픈(4-스트림 -> 3-스트림 -> 2-스트림 안전 폴백)
+ */
 class LogicalCameraManager(
     context: Context,
     private val frameSink: FrameSink
 ) {
     companion object {
         private const val TAG = "LogicalCameraMgr"
-        // 모든 물리 센서와 4:3 네이티브 비율을 일치시켜 화면 찌그러짐(납작함) 원천 차단
         const val PREVIEW_WIDTH = 1440
         const val PREVIEW_HEIGHT = 1080
+        const val PIP_WIDTH = 640
+        const val PIP_HEIGHT = 480
         const val YUV_WIDTH = 640
         const val YUV_HEIGHT = 480
-        private const val MIN_SWITCH_INTERVAL_MS = 1200L
+        private const val MIN_SWITCH_INTERVAL_MS = 600L
     }
 
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
@@ -60,13 +67,17 @@ class LogicalCameraManager(
     private var uwReader: ImageReader? = null
     private var wideReader: ImageReader? = null
     private var teleReader: ImageReader? = null
+
     private var previewSurface: Surface? = null
+    private var pipSurface: Surface? = null
 
     @Volatile var rig: LogicalCameraRig? = null
         private set
     @Volatile var currentStreamMode: StreamMode = StreamMode.ALL_THREE_QUAD
         private set
     @Volatile var activeMainRole: LensRole = LensRole.WIDE
+        private set
+    @Volatile var activePipRole: LensRole = LensRole.ULTRA_WIDE
         private set
 
     private val isSwitching = AtomicBoolean(false)
@@ -79,10 +90,9 @@ class LogicalCameraManager(
             if (facing != CameraCharacteristics.LENS_FACING_BACK) continue
 
             val caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: continue
-            val isLogical = caps.contains(
-                CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA
-            )
-            if (!isLogical) continue
+            if (!caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA)) {
+                continue
+            }
 
             val physicalIds = chars.physicalCameraIds
             if (physicalIds.size < 2) continue
@@ -103,7 +113,7 @@ class LogicalCameraManager(
             val uwCandidate = candidates.first()
             val wideCandidate = candidates
                 .filter { it.first != uwCandidate.first }
-                .minByOrNull { abs(it.third - 26.0f) }
+                .minByOrNull { abs(it.third - 24.0f) }
                 ?: candidates[1]
             val teleCandidate = candidates
                 .filter {
@@ -111,7 +121,7 @@ class LogicalCameraManager(
                         it.first != wideCandidate.first &&
                         it.third > wideCandidate.third * 1.4f
                 }
-                .minByOrNull { abs(it.third - 85.0f) }
+                .minByOrNull { abs(it.third - 70.0f) }
 
             val discovered = LogicalCameraRig(
                 logicalId = cameraId,
@@ -137,6 +147,7 @@ class LogicalCameraManager(
         } else {
             initialMainRole
         }
+        activePipRole = defaultPipFor(activeMainRole)
 
         startThreads()
         cameraManager.openCamera(
@@ -144,7 +155,7 @@ class LogicalCameraManager(
             object : CameraDevice.StateCallback() {
                 override fun onOpened(device: CameraDevice) {
                     cameraDevice = device
-                    configureSession(preferredMode = StreamMode.ALL_THREE_QUAD)
+                    configureSession(preferredMode = StreamMode.ALL_THREE_QUAD, usePip = pipSurface != null)
                 }
 
                 override fun onDisconnected(device: CameraDevice) {
@@ -162,9 +173,17 @@ class LogicalCameraManager(
         )
     }
 
+    fun setPipSurface(surface: Surface?) {
+        pipSurface = surface
+        if (cameraDevice != null && previewSurface != null) {
+            ctrlHandler?.post {
+                configureSession(preferredMode = StreamMode.ALL_THREE_QUAD, usePip = surface != null)
+            }
+        }
+    }
+
     fun switchMainLens(targetRole: LensRole, force: Boolean = false) {
         val currentRig = rig ?: return
-        if (targetRole == LensRole.ULTRA_WIDE) return
         if (targetRole == LensRole.TELE && currentRig.tele == null) return
         if (targetRole == activeMainRole) return
 
@@ -173,20 +192,27 @@ class LogicalCameraManager(
         if (!isSwitching.compareAndSet(false, true)) return
 
         lastSwitchElapsedMs = now
+        val prevMain = activeMainRole
         activeMainRole = targetRole
+        activePipRole = if (activePipRole == targetRole) prevMain else defaultPipFor(targetRole)
+
         ctrlHandler?.post {
-            configureSession(preferredMode = currentStreamMode)
+            configureSession(preferredMode = StreamMode.ALL_THREE_QUAD, usePip = pipSurface != null)
             isSwitching.set(false)
         }
     }
 
-    /**
-     * 3개 물리 카메라 동시 오픈을 최우선으로 시도하고, 기기 ISP 한계에 따라 단계적 폴백:
-     * ALL_THREE_QUAD (4스트림: Preview + UW + WIDE + TELE)
-     *   -> ALL_THREE_TRIPLE (3스트림: Preview + UW + 나머지 1개 물리렌즈)
-     *   -> DUAL_STREAM_FALLBACK (2스트림: Preview + UW)
-     */
-    private fun configureSession(preferredMode: StreamMode) {
+    fun swapMainAndPip() {
+        switchMainLens(activePipRole, force = true)
+    }
+
+    private fun defaultPipFor(main: LensRole): LensRole = when (main) {
+        LensRole.ULTRA_WIDE -> LensRole.WIDE
+        LensRole.WIDE -> LensRole.ULTRA_WIDE
+        LensRole.TELE -> LensRole.ULTRA_WIDE
+    }
+
+    private fun configureSession(preferredMode: StreamMode, usePip: Boolean) {
         val device = cameraDevice ?: return
         val currentRig = rig ?: return
         val surface = previewSurface ?: return
@@ -195,23 +221,27 @@ class LogicalCameraManager(
         closeSessionOnly()
 
         val hasTele = currentRig.tele != null
-        val candidateModes = when (preferredMode) {
-            StreamMode.ALL_THREE_QUAD -> if (hasTele) {
-                listOf(StreamMode.ALL_THREE_QUAD, StreamMode.ALL_THREE_TRIPLE, StreamMode.DUAL_STREAM_FALLBACK)
-            } else {
-                listOf(StreamMode.ALL_THREE_TRIPLE, StreamMode.DUAL_STREAM_FALLBACK)
-            }
-            StreamMode.ALL_THREE_TRIPLE -> listOf(StreamMode.ALL_THREE_TRIPLE, StreamMode.DUAL_STREAM_FALLBACK)
-            StreamMode.DUAL_STREAM_FALLBACK -> listOf(StreamMode.DUAL_STREAM_FALLBACK)
+        val attempts = mutableListOf<Pair<StreamMode, Boolean>>()
+        if (usePip && pipSurface != null) {
+            if (hasTele) attempts += StreamMode.ALL_THREE_QUAD to true
+            attempts += StreamMode.ALL_THREE_TRIPLE to true
+            attempts += StreamMode.DUAL_STREAM_FALLBACK to true
         }
+        if (hasTele && preferredMode == StreamMode.ALL_THREE_QUAD) {
+            attempts += StreamMode.ALL_THREE_QUAD to false
+        }
+        attempts += StreamMode.ALL_THREE_TRIPLE to false
+        attempts += StreamMode.DUAL_STREAM_FALLBACK to false
 
         val executor = Executor { cmd -> handler.post(cmd) }
 
-        for (mode in candidateModes) {
+        for ((idx, attempt) in attempts.withIndex()) {
+            val (mode, withPip) = attempt
+            val activePip = if (withPip) pipSurface else null
             setupImageReaders(mode, hasTele)
-            val configs = buildOutputConfigs(currentRig, surface, mode)
-            val nextFallback = candidateModes.getOrNull(candidateModes.indexOf(mode) + 1)
-            val callback = createSessionCallback(device, currentRig, mode, nextFallback)
+            val configs = buildOutputConfigs(currentRig, surface, activePip, mode)
+            val nextAttempt = attempts.getOrNull(idx + 1)
+            val callback = createSessionCallback(device, currentRig, mode, withPip, nextAttempt)
             val sessionConfig = SessionConfiguration(
                 SessionConfiguration.SESSION_REGULAR,
                 configs,
@@ -219,7 +249,7 @@ class LogicalCameraManager(
                 callback
             )
 
-            val supported = if (mode == StreamMode.DUAL_STREAM_FALLBACK) {
+            val supported = if (idx == attempts.lastIndex) {
                 true
             } else {
                 runCatching { device.isSessionConfigurationSupported(sessionConfig) }.getOrDefault(false)
@@ -229,13 +259,9 @@ class LogicalCameraManager(
                 currentStreamMode = mode
                 val created = runCatching { device.createCaptureSession(sessionConfig) }
                 if (created.isSuccess) {
-                    Log.i(TAG, "세션 구성 시도: ${mode.label} (activeMain=${activeMainRole.label})")
+                    Log.i(TAG, "세션 구성: ${mode.label}, PIP=$withPip (main=${activeMainRole.label}, pip=${activePipRole.label})")
                     return
-                } else {
-                    Log.w(TAG, "${mode.label} 세션 생성 예외 -> 다음 모드 폴백", created.exceptionOrNull())
                 }
-            } else {
-                Log.w(TAG, "${mode.label} 미지원(ISP 제한) -> 다음 모드 시도")
             }
         }
         frameSink.onCameraError("사용 가능한 카메라 스트림 구성을 찾지 못했습니다.")
@@ -244,6 +270,7 @@ class LogicalCameraManager(
     private fun buildOutputConfigs(
         rig: LogicalCameraRig,
         preview: Surface,
+        pip: Surface?,
         mode: StreamMode
     ): List<OutputConfiguration> {
         val list = mutableListOf<OutputConfiguration>()
@@ -253,7 +280,14 @@ class LogicalCameraManager(
         list += OutputConfiguration(preview).apply {
             setPhysicalCameraId(mainProfile.physicalId)
         }
-        // 2) 초광각 상시 YUV
+        // 2) PIP 보조 프리뷰 Surface (있을 때)
+        if (pip != null && pip.isValid) {
+            val pipProfile = rig.profileFor(activePipRole)
+            list += OutputConfiguration(pip).apply {
+                setPhysicalCameraId(pipProfile.physicalId)
+            }
+        }
+        // 3) 초광각 YUV
         uwReader?.surface?.let { s ->
             list += OutputConfiguration(s).apply {
                 setPhysicalCameraId(rig.ultraWide.physicalId)
@@ -262,7 +296,6 @@ class LogicalCameraManager(
 
         when (mode) {
             StreamMode.ALL_THREE_QUAD -> {
-                // 광각 YUV + 망원 YUV 모두 동시 오픈 (3개 물리 카메라 전부 활성!)
                 wideReader?.surface?.let { s ->
                     list += OutputConfiguration(s).apply {
                         setPhysicalCameraId(rig.wide.physicalId)
@@ -277,8 +310,7 @@ class LogicalCameraManager(
                 }
             }
             StreamMode.ALL_THREE_TRIPLE -> {
-                // 메인 프리뷰 외에 남은 렌즈의 YUV를 열어 3개 물리 카메라 동시 활용
-                if (activeMainRole == LensRole.WIDE && rig.tele != null) {
+                if (activeMainRole == LensRole.TELE && rig.tele != null) {
                     teleReader?.surface?.let { s ->
                         list += OutputConfiguration(s).apply {
                             setPhysicalCameraId(rig.tele.physicalId)
@@ -301,19 +333,19 @@ class LogicalCameraManager(
         device: CameraDevice,
         rig: LogicalCameraRig,
         attemptedMode: StreamMode,
-        nextFallback: StreamMode?
+        withPip: Boolean,
+        nextAttempt: Pair<StreamMode, Boolean>?
     ) = object : CameraCaptureSession.StateCallback() {
         override fun onConfigured(session: CameraCaptureSession) {
             captureSession = session
             currentStreamMode = attemptedMode
-            frameSink.onStreamModeChanged(attemptedMode, activeMainRole)
-            startRepeatingCapture(device, session, rig)
+            frameSink.onStreamModeChanged(attemptedMode, activeMainRole, activePipRole)
+            startRepeatingCapture(device, session, rig, withPip)
         }
 
         override fun onConfigureFailed(session: CameraCaptureSession) {
-            if (nextFallback != null) {
-                Log.w(TAG, "${attemptedMode.label} onConfigureFailed -> ${nextFallback.label} 폴백")
-                configureSession(preferredMode = nextFallback)
+            if (nextAttempt != null) {
+                configureSession(preferredMode = nextAttempt.first, usePip = nextAttempt.second)
             } else {
                 frameSink.onCameraError("카메라 세션 구성 실패 (${attemptedMode.label})")
             }
@@ -323,10 +355,14 @@ class LogicalCameraManager(
     private fun startRepeatingCapture(
         device: CameraDevice,
         session: CameraCaptureSession,
-        rig: LogicalCameraRig
+        rig: LogicalCameraRig,
+        withPip: Boolean
     ) {
         val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
-            previewSurface?.let { addTarget(it) }
+            previewSurface?.let { if (it.isValid) addTarget(it) }
+            if (withPip) {
+                pipSurface?.let { if (it.isValid) addTarget(it) }
+            }
             uwReader?.surface?.let { addTarget(it) }
             wideReader?.surface?.let { addTarget(it) }
             teleReader?.surface?.let { addTarget(it) }
@@ -403,7 +439,7 @@ class LogicalCameraManager(
                 }
             }
             StreamMode.ALL_THREE_TRIPLE -> {
-                if (activeMainRole == LensRole.WIDE && hasTele) {
+                if (activeMainRole == LensRole.TELE && hasTele) {
                     teleReader = makeReader(LensRole.TELE, teleHandler)
                 } else {
                     wideReader = makeReader(LensRole.WIDE, wideHandler)

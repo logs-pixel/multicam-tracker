@@ -40,7 +40,6 @@ pub enum DepthSource {
     TriCamFused = 4,
 }
 
-/// 클래스 필터 모드 (0=전체, 1=사람, 2=차량, 3=동물, 4=사물)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ClassFilter {
@@ -75,13 +74,9 @@ impl ClassFilter {
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BBox {
-    /// 정규화 중심 X (0.0..1.0, 세로 화면 기준)
     pub cx: f32,
-    /// 정규화 중심 Y (0.0..1.0, 세로 화면 기준)
     pub cy: f32,
-    /// 정규화 너비 (0.0..1.0)
     pub w: f32,
-    /// 정규화 높이 (0.0..1.0)
     pub h: f32,
 }
 
@@ -117,6 +112,9 @@ pub struct Detection {
     pub bbox: BBox,
     pub class_id: i16,
     pub confidence: f32,
+    /// 리얼리티뷰 실시간 3D 생성을 위한 추정 거리(m) 및 방위각(deg)
+    pub distance_m: f32,
+    pub azimuth_deg: f32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -173,8 +171,23 @@ pub struct TrailPoint {
     pub y: f32,
 }
 
-pub const MAX_TRAIL_POINTS: usize = 24;
-pub const MAX_CANDIDATE_DETECTIONS: usize = 10;
+/// 동시 잠금 가능한 다중 타겟 스냅샷 (#1 ~ #4)
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LockedTargetSnapshot {
+    pub slot_id: u8,
+    pub class_id: i16,
+    pub bbox_main: BBox,
+    pub distance_m: f32,
+    pub speed_mps: f32,
+    pub azimuth_deg: f32,
+    pub elevation_deg: f32,
+    pub confidence: f32,
+    pub depth_source: u8,
+}
+
+pub const MAX_LOCKED_TARGETS: usize = 4;
+pub const MAX_TRAIL_POINTS: usize = 20;
+pub const MAX_CANDIDATE_DETECTIONS: usize = 12;
 
 #[derive(Debug, Clone)]
 pub struct TelemetrySnapshot {
@@ -182,25 +195,17 @@ pub struct TelemetrySnapshot {
     pub active_main_lens: LensRole,
     pub recommended_main_lens: LensRole,
     pub stream_mode: u8,
-    pub has_target: bool,
-    pub target_class_id: i16,
-    pub target_box_main: BBox,
-    pub target_box_uw: BBox,
-    /// 0.8초 뒤 예측 위치 (리드 포인트, 정규화 좌표)
-    pub predicted_lead_pt: TrailPoint,
-    pub distance_m: f32,
-    pub depth_source: DepthSource,
-    pub speed_mps: f32,
-    pub azimuth_deg: f32,
-    pub elevation_deg: f32,
-    pub confidence: f32,
+    pub thermal_status: u8,
+    pub active_cam_count: u8,
+    pub dropped_frames: u32,
     pub lens_fps: [f32; 3],
     pub inference_latency_ms: f32,
     pub jni_latency_ms: f32,
-    pub dropped_frames: u32,
-    pub thermal_status: u8,
-    pub active_cam_count: u8,
-    pub trail: Vec<TrailPoint>,
+    /// 최대 4개 동시 잠금 타겟 (#1 ~ #4)
+    pub targets: Vec<LockedTargetSnapshot>,
+    /// #1 주 타겟의 이동 궤적
+    pub primary_trail: Vec<TrailPoint>,
+    /// 리얼리티뷰 & 화면 표시용 전체 탐지 후보 (각각 3D 거리·방위각 포함)
     pub candidates: Vec<Detection>,
 }
 
@@ -211,24 +216,14 @@ impl Default for TelemetrySnapshot {
             active_main_lens: LensRole::Wide,
             recommended_main_lens: LensRole::Wide,
             stream_mode: 4,
-            has_target: false,
-            target_class_id: -1,
-            target_box_main: BBox::default(),
-            target_box_uw: BBox::default(),
-            predicted_lead_pt: TrailPoint { x: 0.5, y: 0.5 },
-            distance_m: 0.0,
-            depth_source: DepthSource::None,
-            speed_mps: 0.0,
-            azimuth_deg: 0.0,
-            elevation_deg: 0.0,
-            confidence: 0.0,
+            thermal_status: 0,
+            active_cam_count: 0,
+            dropped_frames: 0,
             lens_fps: [0.0; 3],
             inference_latency_ms: 0.0,
             jni_latency_ms: 0.0,
-            dropped_frames: 0,
-            thermal_status: 0,
-            active_cam_count: 0,
-            trail: Vec::with_capacity(MAX_TRAIL_POINTS),
+            targets: Vec::with_capacity(MAX_LOCKED_TARGETS),
+            primary_trail: Vec::with_capacity(MAX_TRAIL_POINTS),
             candidates: Vec::with_capacity(MAX_CANDIDATE_DETECTIONS),
         }
     }

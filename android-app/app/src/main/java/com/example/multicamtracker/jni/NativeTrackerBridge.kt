@@ -17,7 +17,7 @@ class NativeTrackerBridge : AutoCloseable {
     }
 
     private var handlePtr: Long = nativeCreate()
-    private val telemetryBuf: ByteBuffer = ByteBuffer.allocateDirect(1024).order(ByteOrder.LITTLE_ENDIAN)
+    private val telemetryBuf: ByteBuffer = ByteBuffer.allocateDirect(2048).order(ByteOrder.LITTLE_ENDIAN)
 
     fun configureLens(profile: PhysicalLensProfile) {
         if (handlePtr == 0L) return

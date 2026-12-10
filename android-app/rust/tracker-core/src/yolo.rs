@@ -57,6 +57,8 @@ pub fn decode_yolov8_output(
             bbox: BBox { cx, cy, w, h }.clamped(),
             class_id: best_cls,
             confidence: best_score.clamp(0.0, 1.0),
+            distance_m: 0.0,
+            azimuth_deg: 0.0,
         });
     }
 

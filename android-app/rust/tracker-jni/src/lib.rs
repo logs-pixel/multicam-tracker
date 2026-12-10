@@ -341,7 +341,7 @@ pub extern "system" fn Java_com_example_multicamtracker_jni_NativeTrackerBridge_
         _ => return 0,
     };
     let cap = match env.get_direct_buffer_capacity(&out_buffer) {
-        Ok(c) if c >= 768 => c,
+        Ok(c) if c >= 1536 => c,
         _ => return 0,
     };
 
