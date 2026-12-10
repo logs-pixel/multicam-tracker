@@ -27,7 +27,7 @@ import java.util.Locale
 
 /**
  * Android 15 (갤럭시 S25+) 호환 HUD 통합 MP4 화면 녹화 서비스.
- * 카메라 + PIP + AR 3D + 리얼리티뷰 + 모든 HUD 오버레이를 그대로 Movies/MultiCamTracker/*.mp4로 저장합니다.
+ * 카메라 + PIP + AR 3D + 리얼리티뷰 + 모든 HUD 오버레이를 그대로 Movies/MultiCamTracker 폴더의 MP4로 저장합니다.
  */
 class ScreenRecorderService : Service() {
     companion object {
